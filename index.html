@@ -224,23 +224,27 @@
             position: absolute;
             top: 50%;
             left: 50%;
-            /* The Topdown build uses a 3:2 viewport. Oversize it horizontally
-               to fill the circular window without letterboxing. */
-            width: 150%;
+            width: 100%;
             height: 100%;
             transform: translate(-50%, -50%);
             border: 0;
-            pointer-events: none;
-            background: #05060f;
+        }
+
+        #portal.full {
+            width: 100%;
+            height: 100%;
+            border: 0;
+            border-radius: 0;
+            z-index: 3;
         }
     </style>
 </head>
 <body>
     <canvas id="canvas" aria-label="Fractal animation"></canvas>
 
-    <a id="portal" href="topdown/" target="_blank" rel="noopener" aria-label="Open Topdown">
-        <iframe id="portal-frame" title="Topdown preview" scrolling="no" tabindex="-1"></iframe>
-    </a>
+    <div id="portal">
+        <iframe id="portal-frame" aria-label="Topdown river flyover" src="topdown/" scrolling="no"></iframe>
+    </div>
 
     <header>
         <span id="emblem" aria-hidden="true">
@@ -395,10 +399,20 @@
         const portalFrame = document.getElementById('portal-frame');
         let focus = 0;
 
-        // Start the flyover early: its opening seconds are nearly black space,
-        // so by the time the pointer approaches there is terrain to see.
-        window.addEventListener('load', () => {
-            setTimeout(() => { portalFrame.src = 'topdown/'; }, 1500);
+        // Resize in place. Navigating the iframe would restart the settlement.
+        function syncView() {
+            portal.classList.toggle('full', location.hash === '#topdown');
+        }
+        syncView();
+        window.addEventListener('hashchange', syncView);
+        window.addEventListener('message', event => {
+            if (event.origin !== location.origin || event.source !== portalFrame.contentWindow) return;
+            if (event.data === 'topdown:expand' && !portal.classList.contains('full')) {
+                location.hash = 'topdown';
+            } else if (event.data === 'topdown:close' && portal.classList.contains('full')) {
+                history.replaceState(null, '', location.pathname + location.search);
+                syncView();
+            }
         });
 
         const smoothstep = (a, b, x) => {
@@ -416,7 +430,9 @@
         function updatePortal(dt) {
             const wx = (mouseX / W - 0.5) * 2 * (W / H);
             const wy = (mouseY / H - 0.5) * 2;
-            const target = 1 - smoothstep(0.15, 0.55, Math.hypot(wx, wy));
+            if (portal.classList.contains('full')) focus = 1;
+            const target = portal.classList.contains('full') || portal.matches(':hover, :focus-within') ? 1 :
+                1 - smoothstep(0.15, 0.55, Math.hypot(wx, wy));
             focus += (target - focus) * Math.min(1, dt * 6);
 
             portal.style.opacity = Math.pow(focus, 1.5).toFixed(3);

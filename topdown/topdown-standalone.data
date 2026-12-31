@@ -7,45 +7,95 @@
 precision highp float;
 
 uniform sampler2D texture0;
-
-// Removed: uniform vec3 lightColour; 
+uniform sampler2D overheadTexture;
+uniform float hasOverhead;
+uniform int hasTerrainFire;
+uniform float overheadPass;
+uniform float cachedPass; // -1 shadow mask, 0 normal bake, 1 canopy, 2/3 refined ground/canopy
+uniform sampler2D castMask;
+uniform vec3 castGrid; // top left walking tile and samples per tile (0 when absent)
+uniform vec3 detailWeights; // contrast at 2, 4 and 8 cells per tile
+uniform sampler2D materialTexture;
+uniform sampler2D actorSurface;
+uniform float surfaceScale; // 0 without actors; otherwise used texels per tile
 
 uniform vec3 sunPos;          // normalised direction of the ACTIVE light ‚Äî the sun by
                               // day, the full moon (opposite azimuth) by night
 uniform float shadowStrength; // cast-shadow darkening of the active light (DayCycle.h);
                               // fades to ~0 at the sun‚Üîmoon handover ‚áí march skipped
+uniform float shadowReach; // shared physical range; zero for isolated preview images
+uniform vec3 ridgeGrid; // walking tiles per geography cell, horizon in tiles, fade-in spacing
+// xy: one physical tile in the lighting model. z: physical tiles per sample.
 uniform vec3 pix;
+uniform float coverFootprint; // continuous tiles per sample before grid rounding
+uniform int surfaceQuarries; // standalone down cuts share the legacy CaveRock byte
 uniform float time; // This is now "scaledTime" from C++
 uniform vec2 chunkWorldPos;
-uniform float localDetail; // Ground-cover variation is local-view only.
+uniform float localDetail; // 0 overview, 1 local, 2 local with half-tile material cells.
 
-const int STEPS = 200;
+// Dynamic door field (arena only): a small world-space image whose pixels carry
+// door altitude (G) and material (A). Sampling it lets doors join the literal
+// terrain ‚Äî pixelated albedo, raymarched cast shadows and shaped normals ‚Äî while
+// still swinging.
+uniform sampler2D doorTexture;
+uniform vec4 doorRect;   // world-space x, y, width, height of the field
+uniform float hasDoors;
+uniform float tileWidth; // world units per terrain tile
+uniform vec2 chunkTiles; // chunks are CHUNK_WIDTH x CHUNK_HEIGHT tiles
+// Shared actor field (wildlife, people and wagons): palette (R), height ABOVE GROUND (G), band (B), occupancy/flash (A).
+uniform float playerPass; // player-relative image, continuous world position
+uniform float actorPass; // 0 terrain, 1 actors, 2 furniture light; 3/4 are the quarter-grid variants
+uniform int actorCount;
+uniform sampler2D actorTexture;
+uniform vec4 actorRect;
+// Dynamic patches only. XY is the occupied quarter's centre in world tiles,
+// Z is the reach (at most ten tiles), W is the current flame heat.
+uniform int torchCount;
+uniform vec4 torches[64];
+
+const int MAX_SHADOW_FACES = 400; // up to 200 walking tiles on either axis
 const float rayIntensity = .8;
 const float normalIntensity = 0.8;
+const float furnitureCode = 25500.0; // SnakeField::furniturePalette * 100
+const float waterAlt = 0.295;  // sea level ‚Äî keep in sync with TerrainHeight.h / Chunk.cpp
 
 // Terrain colours
 const vec3 colourDeepWater = vec3(0.0,0.2,0.5);
 const vec3 colourWater = vec3(0.2,0.4,0.7);
-const vec3 colourSand = vec3(0.839,0.714,0.62);
-const vec3 colourGrass = vec3(0.596,0.678,0.353);
 const vec3 colourBush = vec3(0.396,0.522,0.255);
-const vec3 colourForest = vec3(0.278,0.463,0.271);
 const vec3 colourStone = vec3(0.427,0.463,0.529);
-const vec3 colourSnow = vec3(0.824,0.878,0.871);
 const vec3 colourWood  = vec3(0.55, 0.27, 0.07);  // Wood brown
 const vec3 colourBrick = vec3(0.70, 0.35, 0.20);  // Fired brick red
 const vec3 colourThatch = vec3(0.78, 0.70, 0.35); // Straw/thatch yellow
 const vec3 colourDirt  = vec3(0.50, 0.35, 0.20);  // Packed dirt
-const vec3 colourLeaves = vec3(0.18, 0.44, 0.17); // Tree foliage
+const vec3 colourOre    = vec3(0.40, 0.36, 0.42); // Ore-bearing rock, iron-grey
+const vec3 colourCactus = vec3(0.34, 0.52, 0.28); // Cactus flesh, dusty green
+const vec3 colourDeadWood = vec3(0.38, 0.32, 0.27); // Dead, leafless wood
 
-const vec3 COLOR_NIGHT = vec3(0.25, 0.3, 0.5); // Brighter "Moonlight"
-const vec3 COLOR_DAWN  = vec3(0.8, 0.5, 0.3);
-const vec3 COLOR_DAY   = vec3(1.0, 0.95, 0.9);
+// Shared by land, water and the CPU query. Sunrise and sunset have the
+// same elevation but opposite directions along the daily arc.
+vec3 sunlight(float phase) {
+    float elevation = sin(phase);
+    float morning = smoothstep(-.5,.5,cos(phase));
+    vec3 horizon = mix(vec3(.91,.46,.38),vec3(1.0,.65,.46),morning);
+    vec3 light = mix(vec3(.19,.27,.57),horizon,smoothstep(-.22,.20,elevation));
+    return mix(light,vec3(1.0,.97,.91),smoothstep(.20,.84,elevation));
+}
+
+vec3 surfaceLight(float phase, float exposure) {
+    // Interpolate the light reaching the ground, not its tint. Moving
+    // into shade must never brighten a channel, even under a red sunset.
+    vec3 sun = sunlight(phase);
+    if (exposure >= .8) return sun*exposure;
+    vec3 sky = mix(vec3(.15,.25,.52),vec3(.86,.91,1.0),smoothstep(-.22,.84,sin(phase)));
+    float indirect = exposure < .4 ? exposure : .8-exposure;
+    return sky*indirect + sun*(exposure-indirect);
+}
+
 
 in vec2 fragTexCoord;
+in vec4 fragColor;
 out vec4 colour;
-
-// ... [Keep noise, smoothNoise, fbm, getHeight, getNormal, getTerrainColour exactly as they were] ...
 
 float noise(vec2 co){
     return fract(sin(dot(co, vec2(1.9898, 7.233))) * 43758.5453);
@@ -74,19 +124,396 @@ float fbm(vec2 coord) {
     return value;
 }
 
-float getHeight(vec2 fragTexCoord) {
-  return texture(texture0, fragTexCoord).g;
+// The cached material and padded shadow passes share a world-space door field.
+float doorHeightAtTile(vec2 worldTile) {
+  vec2 worldPos = (worldTile + 0.5) * tileWidth;
+  vec2 duv = (worldPos - doorRect.xy) / doorRect.zw;
+  if (duv.x < 0.0 || duv.x >= 1.0 || duv.y < 0.0 || duv.y >= 1.0) return -1.0;
+  vec4 d = texture(doorTexture, duv);
+  if (d.a == 0.0) return -1.0;
+  return d.g;
 }
 
-vec3 getNormal(vec2 pos) {
-  float h = 100.; 
-  float offset = min(pix.x, pix.y) * 0.5;
-  float l = h * getHeight(pos + vec2(-offset, 0.0));
-  float r = h * getHeight(pos + vec2(offset, 0.0));
-  float d = h * getHeight(pos + vec2(0.0, -offset));
-  float u = h * getHeight(pos + vec2(0.0, offset));
-  vec3 normal = normalize(vec3(l - r, d - u, 2.0)); 
-  return normal;
+vec2 worldTileAt(vec2 tile) {
+  return chunkWorldPos / tileWidth + tile * max(pix.z, 1.0) - chunkTiles;
+}
+
+float doorHeightAtUV(vec2 uv) {
+  if (hasDoors < 0.5 || overheadPass > 0.5) return -1.0;
+  vec2 tile = floor(uv * vec2(textureSize(texture0, 0)));
+  return doorHeightAtTile(worldTileAt(tile));
+}
+
+vec2 actorAtUV(vec2 uv) {
+  if (actorCount == 0 || overheadPass > 0.5) return vec2(-1.0);
+  vec2 sampleTile = uv * vec2(textureSize(texture0, 0));
+  vec2 worldTile = chunkWorldPos / tileWidth + (playerPass > 0.5 ? sampleTile : floor(sampleTile) + 0.5) - chunkTiles;
+  if (any(lessThan(worldTile, actorRect.xy)) || any(greaterThanEqual(worldTile, actorRect.xy + actorRect.zw)))
+      return vec2(-1.0);
+  vec4 part = texture(actorTexture, (worldTile - actorRect.xy) / actorRect.zw);
+  if (part.a == 0.0) return vec2(-1.0);
+  float band = floor(part.b * 255.0 + 0.5);
+  float code = floor(part.r * 255.0 + 0.5) * 100.0 + band;
+  if (code >= furnitureCode) {
+      // One field texel covers four furniture cells. The terrain and
+      // actor grids stay unchanged; only occupied quarters receive light.
+      ivec2 q = ivec2(fract(sampleTile) * 2.0);
+      int row = q.y == 0 ? int(floor(part.g * 255.0 + 0.5)) : int(band);
+      int cell = (row >> (4*q.x)) & 15;
+      if (cell == 0) return vec2(-1.0);
+      part.g = float(cell-1) / 255.0;
+  }
+  // A zero-rise torch is a receiver only. Keep its occupancy code but
+  // return no caster, even when its ground is higher than the next tile.
+  if (code >= furnitureCode && part.g == 0.0) return vec2(-1.0, code);
+  // Use the ground under THIS pixel. A centre-sampled absolute height buries
+  // the body in slopes, and a single simulation level rounds to zero RGBA8 bytes.
+  float ground = texelFetch(texture0, ivec2(floor(uv * vec2(textureSize(texture0, 0)))), 0).g;
+  // Actors share a low terrain-relative height field. Keep the encoded rise
+  // in full bytes for upload, then scale it so shadows do not resemble walls.
+  return vec2(min(1.0, ground + part.g * 0.15), part.a < 0.75 ? -code : code);
+}
+
+bool trunk(int id) {
+    return id == 60 || id == 40 || id == 41; // living core, deadwood, thin tip
+}
+
+// Shared by C++, GLSL and Metal. Climate sets the broad region; variation
+// within a climate follows the same walking coordinates at every zoom.
+float soilCorner(int x, int y) {
+    uint n = uint(x)*0x9e3779b9u + uint(y)*0x85ebca6bu;
+    n = (n ^ (n >> 16)) * 0x7feb352du;
+    return float((n ^ (n >> 15)) & 65535u)/65535.0;
+}
+
+float soilPatch(float x, float y) {
+    int i = int(floor(x)), j = int(floor(y));
+    float u = smoothstep(0.0,1.0,x-float(i));
+    float v = smoothstep(0.0,1.0,y-float(j));
+    return mix(mix(soilCorner(i,j),soilCorner(i+1,j),u),
+               mix(soilCorner(i,j+1),soilCorner(i+1,j+1),u),v);
+}
+
+vec3 biomeGround(float h, float t, float m, float x, float y) {
+    // A valley holds more green than an exposed shoulder at the same
+    // rainfall. Break up the broad patches along a second, rotated grid.
+    float region = mix(soilPatch(x/512.0,y/512.0),soilPatch((x+y)/192.0,(y-x)/192.0),.35);
+    float upland = smoothstep(.40,.72,h);
+    float damp = m + .19*(region-.5) - .075*upland;
+    vec3 meadow = mix(vec3(.86,.68,.31),vec3(.63,.73,.32),smoothstep(.21,.42,damp));
+    vec3 woodland = mix(vec3(.46,.61,.24),vec3(.14,.49,.34),smoothstep(.40,.68,damp));
+    vec3 temperate = mix(meadow,woodland,smoothstep(.35,.47,damp));
+
+    vec3 sand = vec3(.93,.77,.49);
+    vec3 clay = mix(vec3(.69,.30,.17),vec3(.89,.53,.29),region);
+    vec3 desert = mix(sand,clay,smoothstep(.40,.48,h));
+    vec3 warm = mix(desert,vec3(.81,.64,.25),smoothstep(.26,.38,damp));
+    warm = mix(warm,vec3(.13,.54,.30),smoothstep(.43,.59,damp));
+    vec3 land = mix(temperate,warm,smoothstep(.55,.66,t));
+
+    float marsh = smoothstep(.62,.74,m)*(1.0-smoothstep(.36,.40,h));
+    land = mix(land,vec3(.28,.45,.32),marsh);
+    vec3 cold = mix(vec3(.67,.64,.50),vec3(.19,.40,.40),smoothstep(.38,.52,damp));
+    land = mix(cold,land,smoothstep(.20,.30,t));
+    vec3 rock = mix(vec3(.45,.48,.56),vec3(.80,.76,.65),region);
+    land = mix(land,rock,smoothstep(.62,.86,h)*.88);
+    vec3 shore = mix(sand,vec3(.49,.46,.31),marsh);
+    land = mix(shore,land,smoothstep(.30,.335,h));
+    return mix(land,vec3(.86,.92,.96),smoothstep(.86,.93,h));
+}
+
+// GL and Metal sample the same half-tile sites. Zoom changes the sample
+// footprint, not placement.
+#define FIND_NONE 0
+#define FIND_FLOWER 1
+#define FIND_BUD 2
+#define FIND_TWIG 3
+#define FIND_FROND 4
+#define FIND_SHELL 5
+#define FIND_CAP 6
+
+struct GroundFind {
+    int shape;
+    float seed;
+    vec3 pigment;
+};
+
+bool treeCrown(int id) {
+    return id >= 22 && id <= 25; // includes autumn leaves, not shrubs
+}
+
+// A small object occupies roughly half a site. Use linear rather than
+// area coverage so a single coloured cell still reads at a distance.
+float findCoverage(float count, float sitesAcross) {
+    return min(1.0,sqrt(.5*count)/sitesAcross);
+}
+
+GroundFind groundFind(vec2 site, vec3 climate, bool shore, bool grove) {
+    GroundFind item;
+    item.shape = FIND_NONE;
+    item.pigment = vec3(0);
+    item.seed = soilCorner(int(site.x),int(site.y));
+    float density = shore ? .24 : grove ? .13 : .11;
+    if (item.seed >= density) return item;
+    float kind = fract(item.seed*37.0);
+    if (shore || grove) {
+        if (kind < .34) {
+            item.shape = FIND_TWIG;
+            item.pigment = shore ? vec3(.79,.62,.41) : vec3(.47,.33,.18);
+        } else if (kind < .68) {
+            item.shape = FIND_FROND;
+            item.pigment = shore ? vec3(.39,.49,.20) : vec3(.54,.75,.24);
+        } else {
+            item.shape = shore ? FIND_SHELL : FIND_CAP;
+            item.pigment = shore ? vec3(1.08,.96,.80) : vec3(.93,.38,.16);
+        }
+    } else {
+        // Most meadows are plain grass. Within a flowering area, only
+        // the small peaks of the local growth field support a cluster.
+        vec2 tile = floor(site*.5);
+        float field = smoothstep(.53,.76,soilPatch(tile.x/12.0+5.25,tile.y/12.0-2.8));
+        if (field == 0.0) return item;
+        vec2 centre = site*.5+.25;
+        float bloom = soilPatch(centre.x/2.5,centre.y/2.5) + .25*(climate.b-.45);
+        if (item.seed >= density*field*smoothstep(.65,.92,bloom)) return item;
+        float variety = soilPatch(centre.x/5.0+31.0,centre.y/5.0);
+        item.shape = kind < .30 ? FIND_BUD : FIND_FLOWER;
+        item.pigment = variety < .35 ? vec3(1.15,.84,.21) :
+                       variety < .65 ? vec3(1.16,1.13,.94) : vec3(.85,.70,1.22);
+    }
+    return item;
+}
+
+struct Cover {
+    vec3 soil;    // without the small objects
+    vec3 albedo;  // coarse pigment, including all sites in the sample
+    GroundFind site;
+};
+
+Cover groundFinds(vec3 soil, vec2 world, vec3 climate, float bank, float litter, int upper,
+                  int selected, float stride, float local) {
+    Cover cover;
+    cover.soil = soil;
+    cover.albedo = soil;
+    cover.site.shape = FIND_NONE;
+    cover.site.seed = 0.0;
+    cover.site.pigment = vec3(0);
+    bool leaves = treeCrown(upper);
+    bool shore = climate.g < .335 && bank > 0.0;
+    bool grove = leaves || litter > 0.0;
+    if (local <= 0.0 || stride > 4.0 || climate.g > .70 || (upper != 0 && !leaves)) return cover;
+    if (!shore && !grove && (climate.g < .335 || climate.r < .25 || climate.b < .30)) return cover;
+
+    // Map samples are centred on a block of walking tiles. Include the
+    // entire block, not just whichever tile became its new centre.
+    int width = int(2.0*stride);
+    vec2 origin = (world-floor(stride*.5))*2.0;
+    vec3 sum = vec3(0);
+    float count = 0.0;
+    for (int i=0; i<width*width; ++i) {
+        vec2 site = origin + vec2(i%width,i/width);
+        GroundFind item = groundFind(site,climate,shore,grove);
+        if (item.shape == FIND_NONE) continue;
+        sum += item.pigment;
+        count += 1.0;
+        if (i == selected) cover.site = item;
+    }
+    if (count > 0.0)
+        cover.albedo = mix(soil,sum/count,local*findCoverage(count,float(width)));
+    return cover;
+}
+
+// Shared by the GL/WebGL and Metal ground bakes. Only laid streets
+// have verges: not wear, building floors, plazas or other verges.
+bool streetMaterial(int id) {
+    return id == 53 || id == 225 || id == 54;
+}
+
+// One encoded step can belong to the same grade. Don't carry a verge
+// up a terrace, down a cut or into water. Both heights are in bytes.
+bool streetVerge(int id, int road, int soil) {
+    return streetMaterial(id) && road >= 76 && soil >= 76 && abs(road-soil) <= 1;
+}
+
+// Offset the joints every other row, including at negative coordinates.
+vec2 staggered(vec2 cell, float span) {
+    float offset = span * fract(cell.y * 0.5);
+    return vec2(floor((cell.x + offset) / span), cell.y);
+}
+
+vec3 streetColour(int id, vec2 cell) {
+    if (id == 225) { // Graded gravel, also used by generated roads.
+        float grit = floor(noise(cell) * 4.0) / 3.0;
+        return mix(vec3(.60,.47,.33), vec3(.75,.63,.46), grit);
+    }
+    if (id == 230)
+        return mix(vec3(.35,.27,.18), vec3(.50,.39,.26), noise(cell));
+
+    vec3 pavement = vec3(.55,.51,.44);
+    if (id == 210) return pavement; // Legacy floors and streets keep their own grain.
+
+    // Lay out the same 2x1 courses as the close stone faces. Early
+    // lanes show more of the tamped earth between the rough stones.
+    float band = floor(noise(staggered(cell,2.0)) * 4.0) / 3.0;
+    if (id == 53) return mix(pavement,vec3(.86,.68,.45),.70) * (.93 + .14*band);
+    return pavement * (1.0 + .16*band); // 54: dressed flagstones
+}
+
+// Dressed masonry uses the same world-aligned courses as street paving.
+bool rampartMaterial(int id) {
+    return id == 202 || id == 204 || id == 206;
+}
+
+// A change of level *within* a flight or parapet. The drop off the
+// side of the stairs and the high walk beside them aren't risers.
+float rampartDrop(int id, float height, int other, float neighbour) {
+    return id == other ? sign(height-neighbour) : 0.0;
+}
+
+// Edges: a lower neighbour (x), a higher one (y). Keep the large shapes
+// in the tile bake, before the smaller bevels resolve at walking zoom.
+vec3 rampartColour(int id, vec2 tile, vec2 edges) {
+    if (id == 202) { // Cool 2x1 flags; match the joints in stoneFace.
+        float slab = floor(noise(staggered(tile,2.0))*4.0)/3.0;
+        return mix(vec3(.40,.45,.49),vec3(.49,.53,.57),slab);
+    }
+    float grain = .97 + .06*noise(tile);
+    if (id == 204) { // Pale cap blocks, weathered in the cut between merlons.
+        return mix(vec3(.81,.78,.69),vec3(.58,.57,.53),edges.y)*grain;
+    }
+    // Warm worn nosing above the riser, darker stone at its foot.
+    return vec3(.60,.54,.47)*grain*(1.0 + .19*edges.x - .16*edges.y);
+}
+
+// A high wall blocks more of the sky near its foot. Only strengthen a
+// real ray hit, tapering back to ordinary cast shade away from the wall.
+float rampartShade(int id, float rise, float distanceAlong) {
+    if (!rampartMaterial(id)) return 1.0;
+    return 1.0 + .25*smoothstep(1.0,5.0,255.0*(rise-.5*distanceAlong));
+}
+
+
+const ivec2 cardinal[4] = ivec2[4](ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1));
+
+// Only ask for dry, natural soil on a one-texel-per-tile plane. The
+// padded material image spans seams and never contains inferred verges.
+bool besideStreet(sampler2D terrain, ivec2 tile, float ground) {
+    int soil = int(round(ground*255.0));
+    for (int i=0; i<4; ++i) {
+        vec4 neighbour = texelFetch(terrain,tile+cardinal[i],0);
+        if (streetVerge(int(round(neighbour.a*255.0)),int(round(neighbour.g*255.0)),soil)) return true;
+    }
+    return false;
+}
+
+// Preserve the material of the actual blocker, not the floor under it.
+vec2 casterAt(ivec2 tile) {
+  vec2 caster = texelFetch(texture0,tile,0).ga;
+  // Crowns still cast shadows on the ground while their colour pass can fade.
+  if (hasOverhead > 0.5) {
+      vec4 upper = texelFetch(overheadTexture,tile,0);
+      if (upper.a > 0.0 && upper.g > caster.x) caster = upper.ga;
+  }
+  // Doors block shadow rays exactly like the walls they hang between.
+  if (hasDoors > .5 && overheadPass < .5) {
+      float door = doorHeightAtTile(worldTileAt(vec2(tile)));
+      if (door > caster.x) caster = vec2(door,100.0/255.0);
+  }
+  // Actor cast shadows use a separate one-block probe in main(). Do not let
+  // the long terrain ray march turn their low bodies into extended shadows.
+  return caster;
+}
+
+float rampartEdge(sampler2D terrain, ivec2 tile, int side, int id, float height) {
+    vec4 other = texelFetch(terrain,tile+cardinal[side],0);
+    return rampartDrop(id,height,int(round(other.a*255.0)),other.g);
+}
+
+vec2 rampartEdges(ivec2 tile, int id, float height) {
+    vec2 edges = vec2(0);
+    // Coarse regional samples need not belong to the same flight.
+    if (id != 202 && pix.z <= 1.0) {
+        for (int i=0; i<4; ++i) {
+            float drop = rampartEdge(texture0,tile,i,id,height);
+            edges = max(edges,vec2(drop,-drop));
+        }
+    }
+    return edges;
+}
+
+// Ground height of an exact texel, including any door geometry on that tile.
+float groundHeight(ivec2 tile) {
+  float h = texelFetch(texture0, tile, 0).g;
+  if (hasDoors > .5 && overheadPass < .5) h = max(h,doorHeightAtTile(worldTileAt(vec2(tile))));
+  return h;
+}
+
+float heightAtTexel(ivec2 tile, vec2 offset) {
+  return max(groundHeight(tile),actorAtUV((vec2(tile) + offset) / vec2(textureSize(texture0, 0))).x);
+}
+
+bool treeSoil(int id) {
+    return id == 255 || id == 51 || id == 52;
+}
+
+bool quarryFloor(int id) {
+    return id == 185 && surfaceQuarries != 0;
+}
+
+// Once each sample spans many physical tiles, single-tile slopes are
+// nearly flat. Recover the shape of the hillside from the surrounding
+// ground, not the height of a lone tree on it. Both passes use the same
+// slope so a wooded ridge reads through its canopy.
+float landHeight(ivec2 tile) {
+    vec4 ground = overheadPass > .5 ? texelFetch(overheadTexture,tile,0)
+                                    : texelFetch(texture0,tile,0);
+    // Paths keep the soil height. A trunk or wall is a local caster, not
+    // an elevation sample for the mountain behind it.
+    int id = int(round(ground.a*255.0));
+    bool land = treeSoil(id) || quarryFloor(id) || streetMaterial(id) || id == 230;
+    return land ? max(ground.g,waterAlt) : -1.0;
+}
+
+float landStep(ivec2 tile, ivec2 axis) {
+    // Keep the terrace on one face as in the old overview. The wider
+    // slope gives the hill its shape without widening each step.
+    float h = landHeight(tile), before = landHeight(tile-axis);
+    float face = min(h,before) < 0.0 ? 0.0 : before-h;
+    float a = landHeight(tile-3*axis), b = landHeight(tile+3*axis);
+    float broad = min(a,b) < 0.0 ? 0.0 : (a-b)/6.0;
+    return face + .35*broad;
+}
+
+vec3 getNormal(ivec2 tile, vec2 offset) {
+  float h = 100.0 / max(pix.z, 1.0);
+  // Integer neighbours keep lighting independent of UV rounding and camera
+  // motion. The padded chunk texture provides all four neighbours.
+  float l = h * heightAtTexel(tile + ivec2(-1, 0), offset);
+  float r = h * heightAtTexel(tile + ivec2(1, 0), offset);
+  float d = h * heightAtTexel(tile + ivec2(0, -1), offset);
+  float u = h * heightAtTexel(tile + ivec2(0, 1), offset);
+  // The central difference spans two texels; retain the one-texel slope scale.
+  vec2 slope = vec2(l-r,d-u) * .5;
+  if (pix.z > 1.0) {
+      vec2 relief = vec2(landStep(tile,ivec2(1,0)),landStep(tile,ivec2(0,1)));
+      // Divide by the actual distance between samples. The vertical
+      // exaggeration follows continuous zoom, not the rounded grid.
+      vec2 broad = relief * (h * min(coverFootprint,ridgeGrid.x));
+      slope = mix(slope,broad/(1.0+.15*length(broad)),smoothstep(1.0,4.0,coverFootprint));
+  }
+  return normalize(vec3(slope,2.0));
+}
+
+// Player body normals follow the small local image, not world tile crossings.
+vec3 playerNormal(vec2 uv) {
+  vec2 worldTile = chunkWorldPos / tileWidth + uv * vec2(textureSize(texture0,0)) - chunkTiles;
+  vec2 local = (worldTile - actorRect.xy) / actorRect.zw;
+  vec2 texelStep = 1.0 / vec2(textureSize(actorTexture,0));
+  float l = texture(actorTexture,local - vec2(texelStep.x,0)).g;
+  float r = texture(actorTexture,local + vec2(texelStep.x,0)).g;
+  float d = texture(actorTexture,local - vec2(0,texelStep.y)).g;
+  float u = texture(actorTexture,local + vec2(0,texelStep.y)).g;
+  return normalize(vec3((l-r)*60.0,(d-u)*60.0,2.0));
 }
 
 // Terrain colors are per tile.
@@ -97,29 +524,113 @@ vec3 biomeFoliage(float t, float m) {
     return mix(vec3(0.18,0.32,0.30), leaves, smoothstep(0.21,0.29,t));
 }
 
-vec3 biomeGround(float h, float t, float m) {
-    vec3 stone = vec3(0.427,0.463,0.529);
-    vec3 sand = vec3(0.855,0.714,0.455);
-    vec3 plains = vec3(0.596,0.678,0.353);
-    vec3 forest = mix(vec3(0.396,0.522,0.255), vec3(0.278,0.463,0.271), smoothstep(0.4,0.7,h));
-    vec3 temperate = mix(plains, forest, smoothstep(0.36,0.44,m));
-    vec3 badlands = mix(vec3(0.694,0.369,0.243), vec3(0.79,0.51,0.31), smoothstep(0.46,0.62,h));
-    vec3 desert = mix(sand, badlands, smoothstep(0.41,0.45,h));
-    vec3 warm = mix(desert, vec3(0.702,0.663,0.306), smoothstep(0.28,0.36,m));
-    warm = mix(warm, vec3(0.188,0.459,0.290), smoothstep(0.48,0.56,m));
-    vec3 col = mix(temperate, warm, smoothstep(0.56,0.64,t));
-    float marsh = smoothstep(0.64,0.72,m) * (1.0-smoothstep(0.36,0.40,h));
-    col = mix(col, vec3(0.369,0.471,0.322), marsh);
-    vec3 cold = mix(vec3(0.569,0.592,0.545), vec3(0.255,0.404,0.388), smoothstep(0.41,0.49,m));
-    col = mix(cold, col, smoothstep(0.21,0.29,t));
-    col = mix(col, stone, smoothstep(0.70,0.88,h)*0.65);
-    vec3 shore = mix(sand, vec3(0.48,0.49,0.37), marsh);
-    col = mix(shore, col, smoothstep(0.30,0.335,h));
-    return mix(col, vec3(0.824,0.878,0.871), smoothstep(0.87,0.93,h));
+vec3 groveFoliage(vec3 foliage, vec2 worldTile, float moisture) {
+    if (localDetail < 0.5) return foliage;
+    // Crowns and shrubs share a field at roughly the tree grove wavelength.
+    // Damp sites favour blue greens, drier sites yellow greens.
+    float patchValue = smoothNoise(worldTile / 65.0);
+    float damp = smoothstep(0.40, 0.70, moisture);
+    float cool = smoothstep(0.24, 0.76, patchValue + 0.24 * (damp - 0.5));
+    return foliage + mix(vec3(.095,.055,-.045), vec3(-.065,-.025,.075), cool);
 }
 
-vec3 getTerrainColour(float h, float t, float m) {
-    return biomeGround(h, t, m);
+// Seasonal colour belongs to the material tile, independent of zoom.
+vec3 crownColour(vec4 material, vec2 worldTile) {
+    vec3 green = groveFoliage(biomeFoliage(material.r,material.b),worldTile,material.b);
+    float id = material.a*255.0;
+    if (id >= 24.5) return green;
+    // Chlorophyll loss first dulls the green, then dry foliage browns.
+    float value = dot(green,vec3(.213,.715,.072));
+    if (id < 22.5) return mix(green,vec3(1.20,1.03,.48)*value,.72);
+    if (id < 23.5) return mix(green,vec3(1.46,.97,.46)*value,.91);
+    return vec3(1.18,.68,.40)*value;
+}
+
+// Natural soil only. World tiles own the patches, including in an actor's
+// contact halo. Fade out fields smaller than the regional sample spacing.
+Cover groundCover(sampler2D terrain, vec3 base, ivec2 tile, vec2 world, vec3 climate, int site) {
+    float h = climate.g, moisture = climate.b;
+    // The close pass can follow a regional bake. Its material plane
+    // always has one texel per tile, regardless of the last map stride.
+    float stride = cachedPass > 1.5 ? 1.0 : max(1.0,pix.z);
+    float footprint = cachedPass > 1.5 ? 1.0 : coverFootprint;
+    float local = 1.0-smoothstep(1.0,4.0,footprint);
+    float grain = noise(world);
+    float broad = mix(.5,smoothNoise(world/32.0),1.0-smoothstep(8.0,32.0,footprint));
+    float cluster = mix(broad,smoothNoise(world/8.0),1.0-smoothstep(2.0,8.0,footprint));
+    float growth = mix(broad,cluster,.55) + .22*local*(smoothNoise(world/3.0)-.5);
+
+    // Read water and leaves from the padded planes, never the reveal
+    // mask. A wall, trunk or roof shouldn't imply a rocky slope or litter.
+    float bank = 0.0, litter = 0.0, rise = 0.0;
+    if (local > 0.0) {
+        int reach = int(8.0/stride);
+        for (int i=0;i<4;++i) {
+            ivec2 dir = cardinal[i];
+            ivec2 nearTile = tile + dir*(stride < 2.0 && grain > .35 ? 2 : 1);
+            vec4 neighbour = texelFetch(terrain,nearTile,0);
+            if (neighbour.a > 254.5/255.0 && neighbour.g < waterAlt) bank = 1.0;
+            if (hasOverhead > .5) {
+                int id = int(round(texelFetch(overheadTexture,nearTile,0).a*255.0));
+                if (treeCrown(id)) litter += .35;
+            }
+            // A memory replay has only four cells of recorded-edge padding.
+            ivec2 farTile = clamp(tile+dir*reach,ivec2(0),textureSize(terrain,0)-1);
+            vec4 slope = texelFetch(terrain,farTile,0);
+            if (slope.a > 254.5/255.0 && slope.g >= waterAlt)
+                rise = max(rise,abs(slope.g-h)*255.0);
+        }
+    }
+
+    // Broad dry straw and darker grass. Resolve individual pale tips
+    // only on the finer grid; never paint an entire tile as a seed head.
+    float grass = smoothstep(.30,.335,h) * (1.0-smoothstep(.65,.83,h))
+                * smoothstep(.22,.37,moisture) * smoothstep(.14,.3,climate.r);
+    float lush = growth + .35*(moisture-.45);
+    float clump = floor(5.0*smoothstep(.46,.72,lush))*.2;
+    float straw = floor(4.0*(1.0-smoothstep(.19,.45,lush)))*.25;
+    base = mix(base,base*vec3(.58,.87,1.04),grass*clump);
+    base = mix(base,vec3(.76,.68,.34),.60*grass*straw);
+
+    // Broken bands of exposed rock on steep faces and bare high ground.
+    float exposed = max(smoothstep(.52,.83,h),local*smoothstep(1.0,6.0,rise));
+    float stone = smoothstep(.65,.87,growth+.45*exposed+.12*local*(grain-.5));
+    vec3 rock = mix(vec3(.37,.39,.38),vec3(.66,.65,.59),floor(4.0*cluster)/3.0);
+    base = mix(base,rock,stone*exposed*(1.0-smoothstep(.86,.93,h)));
+
+    // Cool moss amongst muted ochre litter, then broken reed beds on
+    // the damp bank. All of these take the tile's normal and cast shade.
+    float moss = smoothstep(.25,.70,moisture+.35*(growth-.5));
+    vec3 mulch = mix(vec3(.50,.39,.18),vec3(.24,.42,.15),moss);
+    base = mix(base,mulch,local*min(litter,1.0)*(.35+.47*cluster));
+    float reeds = bank*local*smoothstep(.23,.46,moisture)*smoothstep(.13,.32,climate.r)
+                * (1.0-smoothstep(.32,.38,h))*smoothstep(.41,.64,growth);
+    vec3 reed = mix(vec3(.23,.40,.19),vec3(.66,.69,.29),floor(grain*3.0)*.5);
+    vec3 albedo = mix(base,reed,reeds)*(.92 + .12*floor(cluster*5.0)*.25 + .06*mix(.5,grain,local));
+    int upper = hasOverhead > .5 ? int(round(texelFetch(overheadTexture,tile,0).a*255.0)) : 0;
+    return groundFinds(albedo,world,climate,bank,litter,upper,site,stride,local);
+}
+
+// Keep some local grass showing even under heavy wear. Footsteps change
+// the colour of the soil, not the shape of a tree beside it.
+vec3 wornGround(vec3 ground, vec2 worldTile, bool wellWorn) {
+    vec3 wear = wellWorn ? vec3(.36,.21,.11)
+                         : mix(vec3(.70,.50,.14), vec3(.42,.39,.10), smoothstep(.32,.64,ground.r));
+    float coverage = (wellWorn ? .50 : .24) + .08 * smoothNoise(worldTile / 6.0);
+    return mix(ground, wear, coverage);
+}
+
+// A small cluster with a bright tip and a shaded base. Scatter the tips
+// within their patches, mirroring the side leaf to break up repeating rows.
+float sprig(vec2 cell, float spacing) {
+    float seed = noise(floor(cell / spacing));
+    vec2 origin = floor(fract(seed * vec2(17.0, 43.0)) * (spacing - 1.0));
+    vec2 p = mod(cell, spacing) - origin;
+    if (seed < 0.5) p.x = 1.0 - p.x;
+    if (p.x == 0.0 && p.y == 0.0) return 1.0;
+    if (p.x == 0.0 && p.y == 1.0) return -0.7;
+    if (p.x == 1.0 && p.y == 1.0) return 0.45;
+    return 0.0;
 }
 
 // Two kinds of water share the palette above:
@@ -128,147 +639,1095 @@ vec3 getTerrainColour(float h, float t, float m) {
 //   ‚Ä¢ SIMULATED water (see WaterSimulation) ‚Äî composited on top as a separate
 //     overlay from the per-tile water grid (World::drawWaterTopDown), and drained
 //     by the sim where it reaches baseline water, so it disappears into it.
-const float waterAlt = 0.295;  // sea level ‚Äî keep in sync with TerrainHeight.h / Chunk.cpp
 
-// New helper to determine light colour based on time
-vec3 calculateLightColour() {
-    float dayCycle = sin(time); // -1.0 to 1.0
+// Classify the centre, not the edge: dividing by a non-power-of-two
+// course width can otherwise put a negative joint in the preceding board.
+vec2 coursePixel(vec2 pixel, vec2 size, out float seed) {
+    float row = floor((pixel.y + .5) / size.y);
+    // Round the offset to whole half-cells, including three-cell shingles.
+    pixel.x += 4.0 * floor(size.x * fract(row * .5) * .25);
+    vec2 course = vec2(floor((pixel.x + .5) / size.x), row);
+    seed = noise(course);
+    return pixel - course * size;
+}
 
-    if (dayCycle < -0.2) {
-        return COLOR_NIGHT;
-    } else if (dayCycle < 0.2) {
-        // Transition Night -> Dawn/Dusk
-        float t = (dayCycle + 0.2) / 0.4;
-        return mix(COLOR_NIGHT, COLOR_DAWN, t);
-    } else if (dayCycle < 0.5) {
-        // Transition Dawn -> Day
-        float t = (dayCycle - 0.2) / 0.3;
-        return mix(COLOR_DAWN, COLOR_DAY, t);
+// A broken bevel, not a stripe across the whole course. Clip the corners
+// where two cuts meet and leave broad, quiet patches of worn stone.
+float stoneFace(vec2 p, vec2 size, float seed) {
+    vec2 farEdge = size - 1.0 - p;
+    vec2 edge = min(p, farEdge);
+    float cut = edge.x + edge.y;
+    if (cut < 1.0 || (cut == 1.0 && size.y >= 8.0 && seed < .3)) return -.25;
+    if (min(farEdge.x, farEdge.y) == 0.0) return -.20 + .08 * seed;
+    if (min(p.x, p.y) == 0.0 || cut == 1.0)
+        return .07 + .12 * fract(seed * 7.0 + floor((p.x + p.y) * .25) * .37);
+    if (size.y <= 4.0 || seed < .52) return .025;
+    vec2 chip = floor(vec2(2.0, 1.0) + fract(seed * vec2(13.0, 5.0)) * (size - vec2(5.0, 3.0)));
+    vec2 d = p - chip;
+    if (d.y == 0.0 && (d.x == 0.0 || (d.x == 1.0 && seed > .7))) return -.08;
+    return d.y == 1.0 && d.x == 0.0 ? .065 : .025;
+}
+
+// Match the bake's staggered 6 x 1 tile plank first. Split it into two
+// half-height courses with offset cuts, never spanning a baked joint.
+vec2 floorboardPixel(vec2 pixel, out float width, out float seed) {
+    vec2 p = coursePixel(pixel, vec2(48,8), seed);
+    float cut = seed < .5 ? 20.0 : 32.0;
+    if (p.y >= 4.0) cut = 48.0 - cut;
+    width = p.x < cut ? cut : 48.0 - cut;
+    if (p.x >= cut) p.x -= cut;
+    p.y = mod(p.y, 4.0);
+    seed = noise((pixel - p) * .25); // each piece's world origin, in half-cells
+    return p;
+}
+
+float boardFace(vec2 p, float width, float seed) {
+    if (p.x == width - 1.0) return -.22;
+    if (p.x == 0.0) return .115;
+    if (p.y == 3.0) return -.09;
+    if (p.x == 2.0 && p.y == 1.0 && seed > .55) return -.17;
+    // Taper a run of grain into a knot, leaving the other end clear.
+    float dx = abs(p.x - floor(5.0 + (width - 11.0) * seed));
+    float line = seed < .45 ? 1.0 : 2.0;
+    if (p.y == line && dx <= 1.0) return -.11;
+    if (p.y == line - 1.0 && dx < 3.0) return .105;
+    if (p.y == line && dx < 6.0) return -.045;
+    return p.y == 0.0 ? .065 : .02;
+}
+
+float shingleFace(vec2 p, float width, float seed, float lip) {
+    if (p.y >= lip) return -.22;
+    if (p.y == lip - 1.0) return .13 + .06 * seed;
+    if (p.x == width - 1.0) return -.14;
+    if (p.x == 0.0) return .095;
+    return p.y < 2.0 ? -.045 : .045;
+}
+
+// Connected bands across tile boundaries instead of stamping a plant on each tile.
+float growthBand(vec2 cell, vec2 scale) {
+    float shade = smoothNoise((cell + .5) * scale);
+    return shade < .34 ? -1.0 : (shade > .66 ? 1.0 : 0.0);
+}
+
+// Colour and height share the same tuft. The half-tile grass tone is
+// not geometry. A quarter can rise, then one eighth inside that quarter.
+float tuftLayers(vec2 pixel, float size) {
+    if (size > 2.0) return 0.0;
+    float seed = noise(floor(pixel/2.0));
+    if (seed <= .7) return 0.0;
+    vec2 tip = vec2(fract(seed*17.0) > .5,fract(seed*31.0) > .5);
+    return size == 1.0 && mod(pixel,2.0) == tip ? 2.0 : 1.0;
+}
+
+vec3 meadowCell(vec2 pixel, float layers) {
+    vec2 halfCell = floor(pixel/4.0);
+    float growth = smoothNoise((halfCell+.5)*.57);
+    float band = floor(growth*3.0) + layers;
+    if (band < 1.0) return vec3(.78,.83,.85);
+    if (band < 2.0) return vec3(.94,.96,.98);
+    if (band < 3.0) return vec3(1.05,1.04,.97);
+    if (band < 4.0) return vec3(1.17,1.13,.96);
+    return vec3(1.29,1.23,.96);
+}
+
+// A half-tile site contains four by four eighths. Only its material
+// pattern varies by shape; placement, projection and lighting are shared.
+vec3 findCell(GroundFind item, vec2 p) {
+    if (item.shape == FIND_FLOWER || item.shape == FIND_BUD) {
+        bool bud = item.shape == FIND_BUD;
+        if (p == vec2(0)) return bud ? item.pigment : vec3(1.04,.60,.11);
+        if (abs(p.x)+abs(p.y) == 1.0 && (!bud || p.y < 0.0))
+            return item.pigment * (p.y > 0.0 || p.x > 0.0 ? .83 : 1.0);
+        if (p == vec2(1,1)) return vec3(.34,.59,.15);
+        if (p == vec2(0,2) || (bud && p == vec2(0,1))) return vec3(.19,.39,.13);
+    } else if (item.shape == FIND_TWIG) {
+        if (p == vec2(0,-1)) return item.pigment*1.2;
+        if (p.y == floor(-p.x*.5)) return item.pigment;
+    } else if (item.shape == FIND_FROND) {
+        // Stagger the leaves either side of the stem.
+        if (p.x == 0.0 && p.y >= 0.0) return vec3(.17,.37,.13);
+        if (p == vec2(-1,0) || p == vec2(1,1) || p == vec2(0,-1))
+            return item.pigment;
+        if (p == vec2(-1,2) || p == vec2(1,-1)) return vec3(.32,.53,.22);
+    } else if (item.shape == FIND_SHELL) {
+        // A pale shell with a darker lip and a pebble beside it.
+        if (p == vec2(0,-1) || p == vec2(0)) return item.pigment;
+        if (p == vec2(1,0)) return vec3(.89,.62,.45);
+        if (p == vec2(2,2)) return vec3(.42,.42,.38);
+    } else if (item.shape == FIND_CAP) {
+        // Looking down on the dome: cream flecks inside a continuous rim.
+        vec2 d = p-.5;
+        float r2 = dot(d,d);
+        if (p == vec2(0)) return vec3(1.10,.91,.60);
+        if (r2 < 1.0) return item.pigment*vec3(1.12,1.4,1.3);
+        if (r2 < 4.0) return item.pigment*.78;
+    }
+    return vec3(0);
+}
+
+vec3 refineCover(Cover cover, vec3 tint, vec2 pixel) {
+    // Resolve the cached tile into its four sites, then narrow each
+    // occupied site to the quarter containing its centre before it opens.
+    vec3 soil = cover.soil*tint;
+    vec3 resolved = soil;
+    GroundFind item = cover.site;
+    if (item.shape != FIND_NONE) {
+        vec2 local = mod(pixel,4.0);
+        if (fract(item.seed*109.0) < .5) local.x = 3.0-local.x;
+        if (fract(item.seed*233.0) < .5) local.y = 3.0-local.y;
+        if (fract(item.seed*157.0) < .5) local = local.yx;
+        float centre = float(local.x < 2.0 && local.y < 2.0);
+        resolved = mix(soil,item.pigment,mix(findCoverage(1.0,1.0),centre,detailWeights.y));
+        if (detailWeights.z > 0.0) {
+            vec3 cell = findCell(item,local-1.0);
+            resolved = mix(resolved,cell == vec3(0) ? soil : cell,detailWeights.z);
+        }
+    }
+    // Replace pigment only, leaving the cached daylight and actor shadows.
+    return mix(tint,resolved/cover.albedo,detailWeights.x);
+}
+
+int reliefMaterial(int id, vec4 material) {
+    // Bare ground uses grit rather than shoots.
+    if (id == 255 && (material.g < .335 || material.g > .80 || (material.r > .56 && material.b < .32)))
+        return 50;
+    return id;
+}
+
+// Rise in encoded terrain bytes per walking tile along the dominant
+// axis. Use the same light and vertical scale as the long cached ray.
+vec3 closeRay() {
+    float major = max(abs(sunPos.x),abs(sunPos.y));
+    return vec3(sunPos.xy,sunPos.z*255.0*pix.x)/max(major,.001);
+}
+
+// Distances to the next grid lines along a light ray. Step both axes at
+// a corner: neither cell touching only that point should block the ray.
+float crossFace(vec2 direction, vec2 spacing, inout vec2 next, inout vec2 offset) {
+    float d = min(next.x,next.y);
+    vec2 axes = step(next,vec2(d));
+    offset += axes*sign(direction);
+    next += axes*spacing;
+    return d;
+}
+
+bool groundContact(int id) {
+    return id == 30 || id == 35 || id == 190 || quarryFloor(id); // shrub, cactus, ore or a cut
+}
+
+// At a three-to-one junction join the midpoints of the two terrace
+// edges. A projecting corner loses a triangle; a recess gains one.
+// Leave straight faces, diagonal saddles and constructed ground alone.
+float bankHeight(sampler2D terrain, ivec2 tile, vec2 fraction, vec4 ground) {
+    vec2 p = fraction-.5;
+    if (abs(p.x)+abs(p.y) <= .5 || ground.a < 1.0 || ground.g < waterAlt) return ground.g;
+    ivec2 side = ivec2(sign(p));
+    vec4 x = texelFetch(terrain,tile+ivec2(side.x,0),0);
+    if (x.g == ground.g || x.a < 1.0 || x.g < waterAlt) return ground.g;
+    vec4 y = texelFetch(terrain,tile+ivec2(0,side.y),0);
+    vec4 d = texelFetch(terrain,tile+side,0);
+    return y.a == 1.0 && d.a == 1.0 && x.g == y.g && x.g == d.g ? x.g : ground.g;
+}
+
+// RGB is grass colour, A is contact shade. Resolve the first half-tile
+// missed by the two-tile walking march. A lower sun lengthens a shadow
+// without moving its root.
+vec4 groundBlock(ivec2 tile, vec2 pixel, float size, vec4 material, int surface) {
+    float layers = surface == 255 ? tuftLayers(pixel,size) : 0.0;
+    vec3 tint = surface == 255 ? meadowCell(pixel,layers) : vec3(1.0);
+    if (size > 2.0 || shadowStrength <= .005) return vec4(tint,0);
+
+    vec3 ray = closeRay();
+    float shade = 0.0;
+    // One tuft step is 1/20 of a tile high, in the bake's height units.
+    float stepHeight = .05*255.0*pix.x;
+    vec2 local = mod(pixel,8.0);
+    float receiver = bankHeight(materialTexture,tile,(local+.5*size)/8.0,material);
+    vec2 spacing = (size/8.0)/max(abs(ray.xy),vec2(.0001));
+    vec2 next = .5*spacing, cell = vec2(0);
+    // At most four eighths on each axis. Don't skip thin tips.
+    for (int i = 0; i < 8; ++i) {
+        float d = crossFace(ray.xy,spacing,next,cell);
+        if (d >= .5) break;
+        vec2 offset = cell*size;
+        ivec2 neighbour = ivec2(floor((local+offset)/8.0));
+        bool same = neighbour == ivec2(0);
+        if (same && material.a < 1.0 && surface != 255) continue;
+        vec4 other = same ? material : texelFetch(materialTexture,tile+neighbour,0);
+        int id = int(round(other.a*255.0));
+        if (!same && ((!treeSoil(id) && !groundContact(id)) || other.g < waterAlt)) continue;
+        float h = bankHeight(materialTexture,tile+neighbour,fract((local+offset+.5*size)/8.0),other);
+        float rise = round((h-receiver)*255.0);
+        if (rise > ray.z*d) {
+            shade = max(shade,1.0-d);
+            break;
+        }
+        if (rise != 0.0 || (same && surface != 255) || reliefMaterial(id,other) != 255) continue;
+        float excess = (tuftLayers(pixel+offset,size)-layers)*stepHeight - ray.z*d;
+        // A bare verge doesn't grow shoots that can shadow the next tile.
+        if (excess > 0.0 && (same || !besideStreet(materialTexture,tile+neighbour,other.g)))
+            shade = max(shade,.85*(1.0-d)*min(1.0,excess/stepHeight));
+    }
+    return vec4(tint,shade);
+}
+
+vec4 groundDetail(ivec2 tile, vec2 pixel, float cells, vec4 material, int surface) {
+    float fade = cells == 8.0 ? detailWeights.z : cells == 4.0 ? detailWeights.y : detailWeights.x;
+    float size = 8.0/cells;
+    vec4 child = groundBlock(tile,pixel,size,material,surface);
+    if (fade >= 1.0) return child;
+    vec2 parent = floor(pixel/(2.0*size))*(2.0*size);
+    vec4 coarse = cells == 2.0 ? vec4(1,1,1,0) : groundBlock(tile,parent,2.0*size,material,surface);
+    return mix(coarse,child,fade);
+}
+
+vec3 gritRelief(vec2 halfCell, vec2 quarterCell, vec2 eighthCell) {
+    return (vec3(noise(halfCell), noise(quarterCell), noise(eighthCell)) - .5) * vec3(.13, .09, .06);
+}
+
+// Pick the two nearest sides of this cell. A stair lip runs across the
+// actual step, in either orientation; refine its width, not its location.
+float treadRelief(ivec2 tile, vec2 pixel, float height) {
+    vec2 p = mod(pixel,8.0);
+    vec3 lip = vec3(0);
+    for (int axis=0; axis<2; ++axis) {
+        int side = 2*axis + (p[axis] < 4.0 ? 0 : 1);
+        float drop = rampartEdge(materialTexture,tile,side,206,height);
+        float d = min(p[axis],7.0-p[axis]);
+        lip += drop*vec3(.11,d < 2.0 ? .18 : 0.0,d < 1.0 ? .24 : 0.0);
+    }
+    vec3 grit = gritRelief(floor(pixel*.25),floor(pixel*.5),pixel);
+    return 1.0 + dot(detailWeights,.45*grit + lip - vec3(0,lip.xy));
+}
+
+// All levels inherit the same world-aligned eighth.
+float materialRelief(int id, vec2 eighthCell) {
+    vec2 quarterCell = floor(eighthCell * .5);
+    vec2 halfCell = floor(quarterCell * .5);
+    vec3 relief = vec3(0.0);
+    float seed;
+    if (id == 101 || id == 100 || id == 75) {
+        // Floorboards run across the room; uprights run vertically.
+        float width = 24.0;
+        vec2 p;
+        if (id == 101) p = floorboardPixel(eighthCell, width, seed);
+        else p = coursePixel(eighthCell.yx, vec2(width,4), seed);
+        relief.x = .16 * (seed - .5);
+        relief.y = p.x >= width - 2.0 ? -.14 : (p.x < 2.0 ? .085 : (p.y < 2.0 ? .045 : -.03));
+        relief.z = boardFace(p, width, seed) - relief.y;
+    } else if (id == 85 || id == 110 || id == 160 || id == 180) {
+        float width = id == 110 ? 12.0 : (id == 180 ? 16.0 : 8.0);
+        vec2 p = coursePixel(eighthCell, vec2(width,8), seed);
+        relief.x = .10 * (seed - .5) + (p.y < 4.0 ? .04 : -.04);
+        relief.y = p.y >= 6.0 || p.x >= width - 2.0 ? -.12 : (p.y >= 4.0 ? .115 : .025);
+        // The glint follows the same upturned corners as the lower lip.
+        float lip = 7.0 - max(0.0, 2.0 - min(p.x, width - 1.0 - p.x));
+        relief.z = shingleFace(p, width, seed, lip) - relief.y;
+    } else if (id == 204) {
+        // Square coping stones end at the tile edge, even on a corner.
+        vec2 p = mod(eighthCell,8.0);
+        seed = noise(floor(eighthCell/8.0));
+        relief.x = .08*(1.0-floor(p.x*.25)-floor(p.y*.25));
+        relief.y = .7*stoneFace(floor(p*.5),vec2(4),seed) - relief.x;
+        relief.z = stoneFace(p,vec2(8),seed) - relief.x - relief.y;
+    } else if (id == 53 || id == 54 || id == 150 || (id >= 200 && id <= 210)) {
+        vec2 size = id == 150 ? vec2(8,4) : vec2(16,8);
+        vec2 p = coursePixel(eighthCell, size, seed);
+        relief.x = .145 * (seed - .5);
+        relief.y = .68 * stoneFace(floor(p * .5), size * .5, seed);
+        relief.z = stoneFace(p, size, seed) - relief.y;
+        if (id == 53 || id == 54) {
+            // Show the edge even at walking zoom. The finer bevel
+            // replaces it rather than drawing another line on the face.
+            float lip = p.y < 4.0 ? .05 : -.05;
+            relief.x += lip;
+            relief.y -= lip;
+            if (id == 53) relief = mix(gritRelief(halfCell,quarterCell,eighthCell),relief,.5);
+        }
+    } else if (id == 215 || id == 30 || treeCrown(id)) {
+        vec2 scale = id == 215 ? vec2(.375,.25) : vec2(.45,.4);
+        relief.x = .085 * growthBand(halfCell,scale);
+        if (detailWeights.y > 0.0) relief.y = .065 * growthBand(quarterCell,scale);
+        if (detailWeights.z > 0.0) relief.z = .045 * growthBand(eighthCell,scale);
     } else {
-        return COLOR_DAY;
+        // Broken grit in paths, gravel, soil and rock.
+        relief = gritRelief(halfCell,quarterCell,eighthCell);
+        if (quarryFloor(id)) relief *= .5;
+    }
+    return 1.0 + dot(detailWeights, relief);
+}
+
+// Reconstruct a column from the four nearest tile centres. Vote on
+// occupancy first, then average only occupied heights in terrain byte
+// units. Missing leaves are air, not low points in the canopy.
+float treeHeight(sampler2D plane, ivec2 tile, vec2 p, bool leaves) {
+    tile += ivec2(floor(p));
+    vec2 offset = fract(p)-.5;
+    ivec2 side = ivec2(sign(offset));
+    vec4 c = texelFetch(plane,tile,0);
+    int id = int(round(c.a*255.0));
+    bool filled = leaves ? treeCrown(id) : trunk(id);
+    if (!filled && (leaves || !treeSoil(id) || c.g < waterAlt)) return 0.0;
+
+    vec4 x = texelFetch(plane,tile+ivec2(side.x,0),0);
+    int ix = int(round(x.a*255.0));
+    if (!filled && !trunk(ix)) return 0.0;
+    vec4 y = texelFetch(plane,tile+ivec2(0,side.y),0);
+    vec4 d = texelFetch(plane,tile+side,0);
+    int iy = int(round(y.a*255.0)), diagonal = int(round(d.a*255.0));
+    // A switch of ground material is legal only at a wood/soil corner.
+    // Never bridge different kinds of wood, walls, or water.
+    if (!filled && (!trunk(iy) || !trunk(diagonal) ||
+        (ix == 60) != (iy == 60) || (ix == 60) != (diagonal == 60))) return 0.0;
+    if (!leaves && filled && ((!trunk(ix) && (!treeSoil(ix) || x.g < waterAlt)) ||
+                              (!trunk(iy) && (!treeSoil(iy) || y.g < waterAlt))))
+        return round(c.g*255.0);
+
+    vec4 occupied = leaves ? vec4(1,treeCrown(ix),treeCrown(iy),treeCrown(diagonal))
+                           : vec4(filled,trunk(ix),trunk(iy),trunk(diagonal));
+    vec2 f = abs(offset);
+    vec4 weights = vec4(1.0-f.x,f.x,1.0-f.x,f.x) * vec4(1.0-f.y,1.0-f.y,f.y,f.y);
+    weights *= occupied;
+    float coverage = dot(weights,vec4(1));
+    if (coverage < .5) return 0.0;
+    return dot(weights,vec4(c.g,x.g,y.g,d.g))*255.0/coverage;
+}
+
+// Walk the nearest canopy tiles in order. Sample each crossed strip at
+// its midpoint, snapped to a visible crown cell. Never use reveal opacity.
+float canopyContact(ivec2 tile, vec2 p, float cells, float receiver, vec3 ray) {
+    vec2 spacing = 1.0/max(abs(ray.xy),vec2(.0001));
+    vec2 next = mix(p,1.0-p,step(vec2(0),ray.xy))*spacing;
+    vec2 offset = vec2(0);
+    float shade = 0.0;
+    // Up to three tiles along either axis; the long ray stays in the bake.
+    for (int i = 0; i < 6; ++i) {
+        float d = crossFace(ray.xy,spacing,next,offset);
+        if (d >= 3.0) break;
+        float weight = 1.0-smoothstep(1.0,3.0,d);
+        if (shade >= weight) break;
+        float mid = .5*(d+min(3.0,min(next.x,next.y)));
+        vec2 probe = (floor((p+ray.xy*mid-offset)*cells)+.5)/cells;
+        float cover = treeHeight(overheadTexture,tile+ivec2(offset),probe,true);
+        float excess = cover-receiver-ray.z*d;
+        shade = max(shade,weight*clamp(floor(excess+.5)*.25,0.0,1.0));
+    }
+    return shade;
+}
+
+// X is coverage, Y is shade. Flat blocks keep their baked colour exactly.
+// A higher step toward the sun or moon can only darken that colour.
+vec2 treeBlock(ivec2 tile, vec2 fraction, float cells, bool leaves, float groundHeight) {
+    vec2 p = (floor(fraction*cells)+.5)/cells;
+    float h = treeHeight(materialTexture,tile,p,leaves);
+    if (leaves && h == 0.0) return vec2(0);
+    float receiver = h > 0.0 ? h : groundHeight;
+    vec3 ray = closeRay();
+    vec2 toward = round(ray.xy*cells*.25)/cells;
+    float higher = treeHeight(materialTexture,tile,p+toward,leaves);
+    // Quantise the rise, not both endpoints. On a constant incline the
+    // latter would alternate lit and dark cells along every contour.
+    float shade = floor(clamp(higher-receiver-.25*ray.z,0.0,1.0)*3.0+.5)/3.0;
+    if (!leaves && hasOverhead > .5)
+        shade = max(shade,canopyContact(tile,p,cells,receiver,ray));
+    return vec2(h > 0.0,shade);
+}
+
+void refineTree(int id, vec4 material, ivec2 tile, vec2 world, vec2 fraction, vec2 pixel, float cells, float strength) {
+    bool leaves = treeCrown(id);
+    bool soil = treeSoil(id);
+    // Only three matching neighbours can outvote the centre. Either
+    // orthogonal neighbour supplies the exposed material. A cut corner
+    // receives light at the soil height, not the old trunk top.
+    ivec2 stepX = ivec2(fraction.x < .5 ? -1 : 1,0);
+    vec4 dirt = material;
+    vec2 block = vec2(!soil,0);
+    if (detailWeights.y > 0.0) {
+        if (trunk(id)) dirt = texelFetch(materialTexture,tile+stepX,0);
+        float height = round(dirt.g*255.0);
+        if (detailWeights.z < 1.0)
+            block = mix(block,treeBlock(tile,fraction,4.0,leaves,height),detailWeights.y);
+        if (detailWeights.z > 0.0)
+            block = mix(block,treeBlock(tile,fraction,8.0,leaves,height),detailWeights.z);
+    }
+    if (leaves) {
+        colour.rgb *= materialRelief(id,pixel) * (1.0-strength*block.y);
+        colour.a *= block.x;
+        return;
+    }
+
+    vec3 ground = colour.rgb, wood = colour.rgb;
+    int groundId = int(round(dirt.a*255.0));
+    bool crossed = soil ? block.x > 0.0 : block.x < 1.0;
+    Cover cover;
+    if (id == 255 || crossed) {
+        ivec2 offset = soil ? ivec2(0) : stepX;
+        vec2 soilTile = world+vec2(offset);
+        vec3 albedo = biomeGround(dirt.g,dirt.r,dirt.b,soilTile.x,soilTile.y);
+        if (groundId == 255 && besideStreet(materialTexture,tile+offset,dirt.g)) {
+            // Keep root geometry and contact light, but use gravel, not
+            // meadow tint or finds, even on the exposed edge of a trunk.
+            groundId = 230;
+            albedo = streetColour(groundId,soilTile);
+        } else if (groundId == 255) {
+            ivec2 site = ivec2(floor(fraction*2.0));
+            cover = groundCover(materialTexture,albedo,tile+offset,soilTile,dirt.rgb,site.x+2*site.y);
+            // Remove the baked pigment under a root, but never copy a
+            // neighbouring flower onto the exposed corner of a trunk.
+            albedo = soil ? cover.albedo : cover.soil;
+        } else {
+            albedo = wornGround(albedo,soilTile,groundId == 52);
+        }
+        if (crossed) {
+            int timber = soil ? int(round(texelFetch(materialTexture,tile+stepX,0).a*255.0)) : id;
+            vec3 bark = timber == 60 ? colourWood : colourDeadWood;
+            if (soil) wood *= bark/albedo;
+            else ground *= albedo/bark;
+        }
+    }
+    if (block.x < 1.0) {
+        int surface = reliefMaterial(groundId,dirt);
+        // A trimmed corner borrows the adjacent soil, not its location.
+        vec4 detail = groundDetail(tile,pixel,cells,dirt,surface);
+        vec3 tint = surface == 255 ? detail.rgb : vec3(materialRelief(surface,pixel));
+        if (id == 255 && groundId == 255) tint = refineCover(cover,tint,pixel);
+        ground *= tint * (1.0-strength*max(block.y,detail.a));
+    }
+    colour.rgb = mix(ground,wood*(1.0-strength*block.y),block.x);
+}
+
+// Cast shade affects daylight, not the warm spill from adjacent fires.
+vec3 terrainGlow(sampler2D terrain, ivec2 tile) {
+    if (hasTerrainFire == 0) return vec3(0);
+    float glow = 0.0;
+    ivec2 last = textureSize(terrain,0)-1;
+    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
+        if (x==0 && y==0) continue;
+        ivec2 p = clamp(tile+ivec2(x,y),ivec2(0),last);
+        float id = texelFetch(terrain,p,0).a*255.0;
+        if (id > 63.5 && id < 66.5) glow += x==0 || y==0 ? .18 : .09;
+    }
+    return min(glow,.75)*vec3(1.0,.45,.12);
+}
+
+void refineCached() {
+    bool ground = cachedPass == 2.0;
+    vec2 uv = vec2(fragTexCoord.x, (ground ? 2.0 : 1.0) - fragTexCoord.y * 2.0);
+    vec2 local = clamp(uv * chunkTiles, vec2(0.0), chunkTiles - .0001);
+    vec2 tile = floor(local);
+    vec2 world = chunkWorldPos / tileWidth + chunkTiles + tile;
+    colour = texture(texture0, fragTexCoord);
+    bool actorLighting = false;
+    if (!ground) {
+        colour.a *= texelFetch(overheadTexture,ivec2(tile),0).r;
+        if (colour.a == 0.0) return;
+    } else if (surfaceScale > 0.0) {
+        // The sparse target may be larger than the current patch grid and
+        // include a second, furniture-only band. Its top row is stored last.
+        ivec2 pixel = ivec2(floor(local * surfaceScale));
+        pixel.y = textureSize(actorSurface, 0).y - 1 - pixel.y;
+        vec4 surface = texelFetch(actorSurface, pixel, 0);
+        if (surface.a > 0.0) {
+            // Sparse patches also contain ordinary floor. Refine those
+            // pixels, but never undo the actor's own contact lighting.
+            actorLighting = surface.rgb != colour.rgb;
+            colour = surface;
+            // Torch patches can extend beyond the actor field, or light
+            // a chunk with no actor field at all.
+            vec2 actor = world - actorRect.xy;
+            if (all(greaterThanEqual(actor,vec2(0))) && all(lessThan(actor,actorRect.zw))) {
+                vec4 part = texelFetch(actorTexture,ivec2(actor),0);
+                if (part.a > 0.0 && part.r < 1.0) return; // body, not its floor halo
+            }
+        }
+    }
+    ivec2 address = ivec2(tile + 2.0 * chunkTiles);
+    vec4 material = texelFetch(materialTexture, address, 0);
+    int id = int(round(material.a * 255.0));
+    if (ground && hasDoors > .5 && doorHeightAtTile(world) > material.g) id = 100;
+    else if (material.g < waterAlt || (id >= 64 && id <= 66)) return;
+    float contact = .5*shadowStrength*rayIntensity;
+    if (ground && !actorLighting && !trunk(id) && castGrid.z > 0.0) {
+        ivec2 pixel = ivec2((world-castGrid.xy+fract(local))*castGrid.z);
+        pixel.y = textureSize(castMask,0).y-1-pixel.y;
+        vec4 light = texelFetch(castMask,pixel,0);
+        // Replace the walking ray's attenuation, not the surface colour.
+        if (light.a > .5) {
+            if (light.r != light.g) {
+                vec3 glow = terrainGlow(materialTexture,address);
+                vec3 ratio = (surfaceLight(time,light.g)+glow)/(surfaceLight(time,light.r)+glow);
+                colour.rgb *= mix(vec3(1),ratio,detailWeights.z);
+            }
+            // Don't darken the same step again with the short probe.
+            contact *= 1.0-light.b*detailWeights.z;
+        }
+    }
+    // Keep one shade per visible cell. Don't let an inactive child move
+    // a joint within its parent, even while the next level fades in.
+    float cells = detailWeights.z > 0.0 ? 8.0 : detailWeights.y > 0.0 ? 4.0 : 2.0;
+    vec2 cell = floor(fract(local) * cells);
+    vec2 pixel = world * 8.0 + cell * (8.0 / cells);
+    if (ground ? (treeSoil(id) || trunk(id)) : treeCrown(id)) {
+        refineTree(id,material,address,world,fract(local),pixel,cells,contact);
+    } else if (id == 206) {
+        colour.rgb *= treadRelief(address,pixel,material.g);
+    } else {
+        if (ground && groundContact(id)) {
+            float shade = groundDetail(address,pixel,cells,material,id).a;
+            colour.rgb *= 1.0-contact*shade;
+        }
+        colour.rgb *= materialRelief(reliefMaterial(id,material),pixel);
     }
 }
 
-void main() {
-  // Chunk boundaries are rasterized by the cropped draw geometry.
-  vec2 fragCoord = floor(fragTexCoord * vec2(500)) / vec2(500);
+// All resolutions cross exactly the same tile faces. In the close mask,
+// start the ray on the matching side of the near terrace.
+// Skipping even one face here can displace a long shadow during zoom.
+float castShadow(ivec2 tile, vec2 fraction, float height, vec3 light) {
+    ivec2 extent = textureSize(texture0,0);
+    float reach = shadowReach > 0.0 ? shadowReach : 1.0;
+    float bias = min(pix.x,pix.y)*.1;
+    vec2 spacing = pix.xy*max(pix.z,1.0)/max(abs(light.xy),vec2(.0001));
+    vec2 next = mix(fraction,1.0-fraction,step(vec2(0),light.xy))*spacing;
+    vec2 crossed = vec2(0);
+    float distanceAlong = 0.0;
+    for (int i=0; i<MAX_SHADOW_FACES && distanceAlong<reach; ++i) {
+        ivec2 probe = tile+ivec2(crossed);
+        float z = height+light.z*distanceAlong;
+        if (z>1.0 || any(lessThan(probe,ivec2(0))) || any(greaterThanEqual(probe,extent))) break;
+        vec2 caster = casterAt(probe);
+        // Follow the relief through the local apron of a step. Distant
+        // banks keep the same full-tile projection as the walking bake.
+        if (cachedPass < -.5 && fraction != vec2(.5) && caster.y == 1.0 && distanceAlong < 8.0*pix.x) {
+            // Each cut corner is bounded by a diagonal through two
+            // edge midpoints. The ray can start AND end in trimmed
+            // corners but pass through the full-height bank in between.
+            vec2 start = fraction-crossed;
+            vec2 direction = light.xy/pix.xy;
+            vec4 soil = texelFetch(texture0,probe,0);
+            float exitAt = min(next.x,next.y);
+            vec2 entry = start+direction*distanceAlong, leave = start+direction*exitAt;
+            float h = bankHeight(texture0,probe,entry,soil);
+            vec2 a = entry-.5, b = leave-.5;
+            if (h < soil.g && dot(sign(a),b) < .5) {
+                float t = (dot(abs(a),vec2(1))-.5)/dot(sign(a),a-b);
+                h = max(h,soil.g-light.z*t*(exitAt-distanceAlong));
+            }
+            float farH = bankHeight(texture0,probe,leave,soil);
+            if (farH > soil.g && dot(sign(b),a) < .5) {
+                float t = (.5-dot(sign(b),a))/dot(sign(b),b-a);
+                h = max(h,farH-light.z*t*(exitAt-distanceAlong));
+            }
+            caster.x = h;
+        }
+        if (caster.x > z+bias) {
+            float shade = rampartShade(int(round(caster.y*255.0)),caster.x-height,distanceAlong);
+            return shade*(1.0-smoothstep(0.0,1.0,distanceAlong))*(1.0-smoothstep(.8*reach,reach,distanceAlong));
+        }
+        distanceAlong = crossFace(light.xy,spacing,next,crossed);
+    }
+    return 0.0;
+}
 
-  vec4 rawData = texture(texture0, fragCoord);
+// A ridge is a sample of the hillside, not a solid column. Visit each
+// crossed cell, but measure rise and taper at its centre in walking tiles.
+// RegionalTerrain pads the whole horizon even at the edge of the view.
+float ridgeShade(ivec2 tile, vec3 light) {
+    float base = landHeight(tile);
+    if (base <= waterAlt) return 0.0;
+    float rise = light.z * pix.x / (length(light.xy)*ridgeGrid.x);
+    vec2 toward = normalize(light.xy);
+    vec2 spacing = 1.0/max(abs(toward),vec2(.0001));
+    vec2 next = .5*spacing, crossed = vec2(0);
+    float shade = 0.0;
+    for (int i=0; i<MAX_SHADOW_FACES; ++i) {
+        crossFace(toward,spacing,next,crossed);
+        float d = dot(crossed,toward)*pix.z;
+        float falloff = 1.0-smoothstep(.5*ridgeGrid.y,ridgeGrid.y,d);
+        if (shade >= falloff) break;
+        ivec2 probe = tile+ivec2(crossed);
+        if (any(lessThan(probe,ivec2(0))) || any(greaterThanEqual(probe,textureSize(texture0,0)))) break;
+        float excess = landHeight(probe) - base - d*rise;
+        shade = max(shade,smoothstep(1.0/255.0,.025,excess)*falloff);
+    }
+    return shade * smoothstep(ridgeGrid.z,2.0*ridgeGrid.z,coverFootprint);
+}
+
+float lightStrength(float shade, float normalShadow) {
+    return 1.0-clamp(shade*rayIntensity+normalShadow*normalIntensity,0.0,.8);
+}
+
+// A local ray stops at the flame, not at the sky. A roof above both
+// endpoints isn't a solid column; walls, trunks and moving panels are.
+// All probes stay within the receiving chunk's padded terrain texture.
+float torchLight(ivec2 tile, vec2 offset, float height, out float bodyShadow) {
+    float brightest = 0.0;
+    bodyShadow = 0.0;
+    vec2 world = worldTileAt(vec2(tile));
+    for (int i=0; i<torchCount; ++i) {
+        vec4 source = torches[i];
+        vec2 delta = source.xy-world-offset;
+        float squared = dot(delta,delta);
+        if (squared >= source.z*source.z) continue;
+        float power = (1.0-smoothstep(0.0,source.z,sqrt(squared)))*(.76+.14*source.w);
+        if (power <= brightest) continue;
+
+        ivec2 flame = tile+ivec2(floor(source.xy)-world);
+        float support = texelFetch(texture0,flame,0).g;
+        // Just above a standing person's head in the actor height scale.
+        float top = support + 2.25/255.0;
+        if (height >= top || (hasDoors > .5 && doorHeightAtTile(floor(source.xy)) >= top)) continue;
+
+        vec2 spacing = 1.0/max(abs(delta),vec2(.00001));
+        vec2 next = mix(offset,1.0-offset,step(vec2(0),delta))*spacing;
+        vec2 crossed = vec2(0);
+        ivec2 probe = tile;
+        bool body = false;
+        // At most two faces per tile of reach. Check the entry height,
+        // the lowest point on each traversed segment climbing to the wick.
+        for (int face=0; face<20 && probe!=flame; ++face) {
+            ivec2 previous = probe;
+            float t = crossFace(delta,spacing,next,crossed);
+            probe = tile+ivec2(crossed);
+            float z = mix(height,top,t)+.01/255.0;
+            // Don't shine diagonally through a closed pair of corners.
+            if (probe.x!=previous.x && probe.y!=previous.y &&
+                groundHeight(ivec2(probe.x,previous.y))>z && groundHeight(ivec2(previous.x,probe.y))>z) {
+                power = 0.0;
+                break;
+            }
+            // The face of the flame's own step can also hide it. Don't
+            // count the bearer or hearth itself as an intervening body.
+            if (groundHeight(probe)>z) {
+                power = 0.0;
+                break;
+            }
+            if (probe==flame) break;
+            if (actorCount>0) {
+                float mid = .5*(t+min(next.x,next.y));
+                vec2 uv = (vec2(tile)+offset+mid*delta)/vec2(textureSize(texture0,0));
+                if (actorAtUV(uv).x>z) body = true;
+            }
+        }
+        if (body) bodyShadow = max(bodyShadow,power);
+        else brightest = max(brightest,power);
+    }
+    // A second visible source fills a shadow rather than darkening it twice.
+    bodyShadow = max(0.0,bodyShadow-brightest);
+    return brightest;
+}
+
+void main() {
+  if (cachedPass > 1.5) {
+      refineCached();
+      return;
+  }
+  if (cachedPass > 0.5) {
+      // The lower half of the render target stores the overhead colours. Render
+      // targets are vertically flipped; the reveal mask is a regular image.
+      colour = texture(texture0, fragTexCoord);
+      vec2 maskCoord = vec2(fragTexCoord.x, 1.0 - fragTexCoord.y * 2.0);
+      colour.a *= texture(overheadTexture, maskCoord).r;
+      return;
+  }
+  // Chunk boundaries are rasterized by the cropped draw geometry.
+  ivec2 textureExtent = textureSize(texture0, 0);
+  vec2 sampleTile = fragTexCoord * vec2(textureExtent);
+  ivec2 tile = ivec2(floor(sampleTile));
+  // Normals and material always belong to the tile. Only the cast ray
+  // starts at the finer receiver position in the close ground crop.
+  vec2 fragCoord = playerPass > 0.5 ? fragTexCoord : (vec2(tile) + 0.5) / vec2(textureExtent);
+
+  bool quarters = actorPass > 2.5;
+  bool furniturePass = actorPass == 2.0 || actorPass == 4.0;
+  // Keep the ground shadow ray snapped to its tile even in a detailed
+  // block. Use the actual sub-tile position only for actor contacts.
+  vec2 actorCoord = actorPass > 0.5 ? fragTexCoord : fragCoord;
+  vec2 actorHere = actorAtUV(actorCoord);
+  vec2 towardLight = length(sunPos.xy) > 0.001 ? round(normalize(sunPos.xy)) : vec2(0.0);
+  // A narrow leg casts through both quarters of its one-tile shadow.
+  // Check the intervening half-step even when the farther cell is empty.
+  vec2 adjacent = quarters ? actorAtUV(actorCoord + 0.5*towardLight/vec2(textureExtent)) : vec2(-1.0);
+  float closeCaster = adjacent.y >= furnitureCode ? adjacent.x : -1.0;
+  // Reserved palette 255 is a tile of furniture height, not an actor
+  // colour. Bodies are rasterised first and mask the artwork beneath.
+  bool furniture = actorHere.y >= furnitureCode;
+  if (furniturePass && !furniture) discard;
+  vec4 rawData = texelFetch(texture0, tile, 0);
+  if (overheadPass > 0.5 && rawData.a == 0.0) discard;
   vec3 terrainData = rawData.rgb;
   float materialID = rawData.a * 255.0; // Convert back to 0-255 range approximately
 
   float terrainHeight = terrainData.g;
   float temperature = terrainData.r;
   float moisture = terrainData.b;
+  bool isActor = !furniture && actorHere.x > terrainHeight;
+  terrainHeight = max(terrainHeight, actorHere.x);
 
-  vec3 op = vec3(fragCoord, terrainHeight);
-  vec3 p = op;
+  // A door tile overrides the ground: full wood material at the door's altitude,
+  // so it lights and casts shadows as solid geometry rather than a decal.
+  float doorHere = doorHeightAtUV(fragCoord);
+  if (doorHere > terrainHeight) {
+      isActor = false;
+      furniture = false;
+      terrainHeight = doorHere;
+      materialID = 100.0;
+  }
+  if (furniturePass != furniture) discard;
 
-  float minStepSize = min(pix.x, pix.y);
-
-  vec3 sunDir = sunPos;
-  vec3 stepDir = normalize(sunDir);
-
-  float inShadow = 0.;
-  int n = 0;
-
-  // Skip the march entirely while the active light sits at the horizon (sun‚Üîmoon
-  // handover) ‚Äî its shadows would be invisible anyway.
-  if (shadowStrength > 0.005) {
-    for(int i = 1; i <= STEPS; i ++) {
-      n++;
-      float h = getHeight(p.xy);
-      if(h > p.z + minStepSize * 0.1) {
-        inShadow = 1.;
-        break;
-      }
-      if(p.z > 1.2) break;
-      float heightDiff = max(0.0, p.z - h);
-      float stepSize = max(minStepSize * 2.0, heightDiff * 0.1);
-      p += stepDir * stepSize;
-    }
-
-    if(n >= STEPS - 10) {
-      inShadow = mix(0.0, 1.0, float(n - (STEPS - 10)) / 10.0);
-    }
+  float warm = 0.0, bodyShadow = 0.0;
+  if (actorPass > .5 && torchCount > 0) {
+      vec2 offset = furniturePass || playerPass > .5 ? fract(sampleTile) : vec2(.5);
+      warm = torchLight(tile,offset,terrainHeight,bodyShadow);
+  }
+  if (actorPass > .5 && !furniturePass && warm == 0.0 && !(playerPass > .5 && bodyShadow > 0.0)) {
+      // Outside the lit footprint only actor normals and contacts need shading.
+      bool nearby = closeCaster >= 0.0;
+      for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+          nearby = nearby || actorAtUV(actorCoord + vec2(x,y) / vec2(textureExtent)).x >= 0.0;
+      if (!nearby) discard;
   }
 
-  vec3 normal = getNormal(fragCoord);
-  float normalShadow = (dot(normal, -stepDir) + 1.)/2.;
+  vec3 stepDir = normalize(sunPos);
 
-  float rayDist = length(op - p);
-  float distanceFalloff = 1.0 - smoothstep(0.0, 1.0, rayDist);
-  float softShadow = inShadow * shadowStrength * distanceFalloff;
-  float shadowIntensity = clamp(softShadow * rayIntensity + normalShadow * normalIntensity, 0.0, 0.8);
-  
-  float lightStrength = 1. - shadowIntensity;
-  
-  vec3 currentLightColour = calculateLightColour();
-  
-  vec3 light = clamp(currentLightColour * lightStrength, 0., 1.);
+  float inShadow = 0.;
+  float actorShadow = 0.;
+  bool furnitureContact = false;
+  if (actorCount > 0 && !isActor && length(stepDir.xy) > 0.001) {
+      // Probe exactly one neighbouring terrain block toward the light.
+      // Rounding selects one of the eight neighbours, including diagonals.
+      vec2 neighbourUV = actorCoord + towardLight / vec2(textureExtent);
+      vec2 neighbour = actorAtUV(neighbourUV);
+      if (max(closeCaster,neighbour.x) > terrainHeight) {
+          actorShadow = 1.;
+          furnitureContact = furniturePass || neighbour.y >= furnitureCode || closeCaster > terrainHeight;
+      }
+  }
+  if (playerPass > 0.5 && !isActor) {
+      // Detailed people have their own continuous field, drawn after the
+      // terrain. Composite their local shadow in the same pass as the sun's.
+      float shade = max(.3*actorShadow*shadowStrength,.6*bodyShadow);
+      if (shade == 0.0) discard;
+      colour = vec4(0.0,0.0,0.0,shade);
+      return;
+  }
+  vec3 normal = playerPass > 0.5 ? playerNormal(fragCoord) : getNormal(tile, fract(actorCoord * vec2(textureExtent)));
+  float normalShadow = (dot(normal, -stepDir) + 1.)/2.;
+  if (shadowStrength > 0.005 && terrainHeight >= waterAlt) {
+    vec2 receiver = playerPass > .5 ? fract(sampleTile) : vec2(.5);
+    inShadow = castShadow(tile,receiver,terrainHeight,stepDir);
+    if (coverFootprint > ridgeGrid.z && pix.z > 1.0 && length(stepDir.xy) > .001)
+        inShadow = max(inShadow, ridgeShade(tile,stepDir));
+  }
+  if (cachedPass < -.5) {
+      if (shadowStrength <= .005 || terrainHeight < waterAlt) discard;
+      float receiver = doorHere > rawData.g ? terrainHeight : bankHeight(texture0,tile,fract(sampleTile),rawData);
+      float fine = castShadow(tile,fract(sampleTile),receiver,stepDir);
+      colour = vec4(lightStrength(inShadow*shadowStrength,normalShadow),
+                    lightStrength(fine*shadowStrength,normalShadow),fine,1);
+      return;
+  }
+
+  float softShadow = max(inShadow, actorShadow) * shadowStrength;
+  // The roof remains a caster during a cutaway. Preserve some local
+  // contact contrast under it rather than losing every short shadow.
+  if (furnitureContact) softShadow += 0.5 * inShadow * shadowStrength;
+  vec3 light = surfaceLight(time,lightStrength(softShadow,normalShadow));
+
+  vec3 fireLight = overheadPass < .5 && terrainHeight >= waterAlt ? terrainGlow(texture0,tile) : vec3(0);
+  fireLight += vec3(1.0,.63,.35)*warm*max(.22,1.0-light.r);
+  // The detailed artwork supplies all albedo, including its own grain.
+  if (furniturePass) {
+      colour = vec4(light + fireLight, 1.0);
+      return;
+  }
 
   // Terrain albedo for every tile ‚Äî low ground below the old water line is now just
   // dry land (sand/dirt); simulated water is composited on top in the water pass.
   vec3 baseColour;
+  // The padded image starts one chunk before chunkWorldPos. Anchor material
+  // detail to world tiles, even where two chunks share a halo.
+  vec2 worldTile = worldTileAt(vec2(tile));
+  // Keep grain and foam at the same address as the owning local chunk
+  // even when a larger texture moves under the camera.
+  vec2 ownerTile = mod(worldTile, chunkTiles) + 2.0 * chunkTiles;
+  // Only albedo uses the finer grid. Both the sparse actor pass and the
+  // full bake interpolate UVs in the original padded terrain coordinates.
+  bool fine = localDetail > 1.5 && !isActor;
+  vec2 cell = fine ? worldTile * 2.0 + floor(fract(sampleTile) * 2.0) : worldTile;
+  vec2 grainTile = fine ? cell : ownerTile;
+  float shingleWidth = 0.0;
+  bool cropMaterial = (materialID >= 215.5 && materialID < 219.5) || (materialID >= 119.5 && materialID < 147.5);
+  bool footTraffic = materialID >= 50.5 && materialID < 52.5;
+  // The sparse actor halo and static bake must agree about the ground.
+  // Regional samples more than one tile apart aren't actual neighbours.
+  if (materialID > 254.5 && terrainHeight >= waterAlt && !isActor && overheadPass < .5 &&
+      localDetail > .5 && pix.z <= 1.0 && besideStreet(texture0,tile,terrainHeight)) materialID = 230.0;
+  int id = int(round(materialID));
+  bool street = streetMaterial(id);
+  bool rampartStone = rampartMaterial(id);
+  bool quarry = quarryFloor(id);
 
   // Material Overrides ‚Äî IDs match MaterialID enum in Material.h
-  if (abs(materialID - 85.0) < 2.0) {
+  if (materialID >= 63.5 && materialID < 67.5) {
+      float grain = noise(worldTile);
+      if (materialID < 66.5)
+          grain = noise(worldTile + vec2(floor(time * 2800.0), 0.0));
+      if (materialID < 64.5) baseColour = mix(vec3(.57,.12,.025), vec3(.94,.31,.035), grain);
+      else if (materialID < 65.5) baseColour = mix(vec3(1.,.37,.025), vec3(1.,.88,.22), grain);
+      else if (materialID < 66.5) baseColour = mix(vec3(.32,.057,.026), vec3(.86,.19,.035), grain);
+      else baseColour = mix(vec3(.085,.075,.076), vec3(.25,.22,.20), grain);
+      if (materialID < 66.5 && !isActor) light = vec3(1.);
+  } else if (abs(materialID - 85.0) < 2.0) {
       baseColour = colourThatch;
+      shingleWidth = 2.0;
   } else if (abs(materialID - 110.0) < 2.0) {
       baseColour = vec3(0.48, 0.22, 0.13);
+      shingleWidth = 3.0;
   } else if (abs(materialID - 160.0) < 2.0) {
       baseColour = vec3(0.62, 0.29, 0.18);
+      shingleWidth = 2.0;
+  } else if (quarry) {
+      // The lowered G channel supplies every step, normal and shadow.
+      // Broad stone beds span tiles; only the close pass adds grit.
+      float bed = soilPatch((worldTile.x+worldTile.y)/12.0,(worldTile.y-worldTile.x)/8.0);
+      baseColour = mix(vec3(.50,.49,.46),vec3(.65,.62,.55),bed);
+  } else if (id == 185) {
+      baseColour = mix(vec3(0.30, 0.29, 0.28), vec3(0.45, 0.43, 0.39), noise(cell));
   } else if (abs(materialID - 180.0) < 2.0) {
       baseColour = vec3(0.24, 0.31, 0.39);
-  } else if (materialID > 210.0) {                          // 255 = Default terrain
-      baseColour = getTerrainColour(terrainHeight, temperature, moisture);
+      shingleWidth = 4.0;
+  } else if (rampartStone) {
+      baseColour = rampartColour(id,worldTile,rampartEdges(tile,id,rawData.g));
+  } else if (abs(materialID - 210.0) < 2.0) {          // 210 = Pavement
+      baseColour = streetColour(210,worldTile);
+      if (fine) {
+          vec2 slab = staggered(vec2(cell.x,floor(cell.y * .5)),4.0);
+          baseColour *= (.94 + .18*noise(slab)) * (mod(cell.y,2.0)==0.0 ? 1.05 : .96);
+          grainTile = slab;
+      }
+  } else if (cropMaterial) {
+      float code = floor(materialID + 0.5);
+      float stage = code >= 216.0 ? code - 216.0 : mod(code - 120.0, 4.0);
+      float direction = code >= 216.0 ? 0.0 : 1.0 + floor((code - 120.0) / 4.0);
+      float angle = direction * 0.3926990817;
+      vec2 acrossRows = vec2(-sin(angle), cos(angle));
+      // World anchoring keeps the same field continuous across chunk boundaries.
+      float row = mod(floor(dot(worldTile, acrossRows)), 3.0);
+      baseColour = row == 0.0 ? vec3(.25,.17,.10) : vec3(.38,.25,.14);
+      if (stage > 0.0 && row != 0.0) {
+          vec3 crop = mix(vec3(.30,.48,.17), vec3(.76,.61,.25), stage / 3.0);
+          baseColour = mix(baseColour, crop, .45 + stage * .16);
+          baseColour *= .90 + .15 * noise(worldTile);
+      }
+  } else if (abs(materialID - 215.0) < 0.5) {          // 215 = TownGreen
+      baseColour = mix(biomeFoliage(temperature, moisture), vec3(0.33, 0.48, 0.24), 0.55);
+  } else if (street || id == 230) {
+      baseColour = streetColour(id,id >= 225 ? cell : worldTile);
+  } else if (materialID >= 234.5 && materialID < 238.5) { // 235‚Äì238 = OverviewRoad coverage
+      float coverage = clamp((materialID - 234.0) * 0.25, 0.0, 1.0);
+      baseColour = mix(biomeGround(terrainHeight,temperature,moisture,worldTile.x,worldTile.y),
+                       vec3(0.76, 0.61, 0.39), coverage);
+  } else if (materialID > 220.0) {                   // 255 = Default terrain
+      baseColour = biomeGround(terrainHeight,temperature,moisture,worldTile.x,worldTile.y);
   } else if (materialID > 195.0) {                   // 200 = Stone
       baseColour = colourStone;
+      if (fine) grainTile = staggered(cell, 4.0);
+  } else if (materialID > 188.0 && materialID < 192.0) { // 190 = Ore
+      baseColour = colourOre;
   } else if (materialID > 145.0 && materialID < 155.0) { // 150 = Brick
       baseColour = colourBrick;
-  } else if (materialID > 95.0 && materialID < 105.0) {  // 100 = Wood
+      if (fine) grainTile = staggered(cell, 2.0);
+  } else if (abs(materialID - 101.0) < 0.5) {          // Lighter floorboards against dark walls and doors
+      // Stagger joints and shade a whole board together. Tile-sized
+      // mottling obscures the single-tile partitions in a large room.
+      vec2 plank = staggered(cell, 6.0);
+      baseColour = mix(vec3(.74,.40,.20),vec3(.88,.49,.27),noise(plank));
+  } else if (materialID > 95.0 && materialID < 105.0) {  // Structural timber
       baseColour = colourWood;
+      if (fine) grainTile = staggered(cell.yx, 6.0);
   } else if (materialID > 70.0 && materialID < 80.0) {   // 75 = Thatch
       baseColour = colourThatch;
+      if (fine) grainTile = staggered(cell.yx, 3.0);
+  } else if (footTraffic) {                            // 51 = Trodden, 52 = Footpath
+      vec3 ground = biomeGround(terrainHeight,temperature,moisture,worldTile.x,worldTile.y);
+      baseColour = wornGround(ground, worldTile, materialID > 51.5);
   } else if (materialID > 45.0 && materialID < 55.0) {   // 50 = Dirt
       baseColour = colourDirt;
   } else if (materialID > 55.0 && materialID < 65.0) {   // 60 = Trunk (tree centre)
       baseColour = colourWood;
+  } else if (materialID > 33.0 && materialID < 37.0) {   // 35 = Cactus
+      baseColour = colourCactus;
+      if (fine) baseColour *= 0.90 + 0.18 * noise(staggered(cell.yx, 4.0));
+  } else if (materialID > 38.0 && materialID < 42.0) {   // 40 = DeadWood (dead tree)
+      baseColour = colourDeadWood;
+  } else if (materialID > 28.0 && materialID < 32.0) {   // 30 = Bush (shrub)
+      baseColour = groveFoliage(colourBush, worldTile, moisture);
   } else if (materialID > 20.0 && materialID < 30.0) {   // 25 = Leaves (trees)
-      baseColour = biomeFoliage(temperature, moisture);
+      baseColour = crownColour(rawData,worldTile);
   } else {
-      baseColour = getTerrainColour(terrainHeight, temperature, moisture);
+      baseColour = biomeGround(terrainHeight,temperature,moisture,worldTile.x,worldTile.y);
   }
 
-  // Subtle tile-sized ground cover; retain the original hard pixel edges.
-  if (localDetail > 0.5 && materialID > 210.0 && terrainHeight > waterAlt) {
-      vec2 tile = chunkWorldPos / 10.0 + floor(fragTexCoord * 500.0) - 200.0;
-      float groundPatch = floor(fbm(tile * 0.12) * 5.0) / 4.0;
-      baseColour *= 0.92 + 0.12 * groundPatch + 0.06 * noise(tile);
+  // Keep grove and ground-cover patches at their original world scale. The
+  // finer cells pick out individual shoots, or low flecks on bare ground.
+  if (fine && abs(materialID - 30.0) < .5)
+      baseColour *= 0.94 + 0.09 * noise(cell) + 0.18 * sprig(cell, 3.0);
+  // Fade sparse samples of worked rock back into the local soil. A
+  // single sampled cut must not become a whole slab at map scale.
+  bool distantCut = quarry && coverFootprint > 2.0;
+  if (localDetail > 0.5 && !isActor && (materialID > 240.0 || abs(materialID - 215.0) < 2.0 || distantCut) && terrainHeight > waterAlt) {
+      if ((materialID > 254.5 || distantCut) && overheadPass < .5) {
+          vec3 soil = distantCut ? biomeGround(rawData.g,temperature,moisture,worldTile.x,worldTile.y) : baseColour;
+          vec3 land = groundCover(texture0,soil,tile,worldTile,rawData.rgb,-1).albedo;
+          baseColour = distantCut ? mix(baseColour,land,smoothstep(2.0,8.0,coverFootprint)) : land;
+      } else {
+          vec2 groundTile = (fine ? cell * 0.5 : worldTile) - chunkTiles;
+          float groundPatch = floor(fbm(groundTile * 0.12) * 5.0) / 4.0;
+          baseColour *= 0.92 + 0.12 * groundPatch + 0.06 * noise(groundTile);
+      }
+      if (fine && !cropMaterial) {
+          bool bare = terrainHeight < 0.335 || terrainHeight > 0.80 || (temperature > 0.56 && moisture < 0.32);
+          if (bare) baseColour *= 1.0 + 0.08 * sprig(cell.yx, 7.0);
+          else baseColour += vec3(.055,.06,.015) * sprig(cell, 5.0);
+      }
   }
 
-  // Stamped materials (dirt roads through stone keeps): a per-tile shade step,
-  // quantized to a few bands, so buildings stay as chunky as the terrain instead
-  // of rendering as one smooth flat-colour slab.
-  if (materialID > 45.0 && materialID < 210.0) {
-      float band = floor(noise(fragCoord * 500.0) * 4.0) / 3.0;   // 4 flat steps
+  // Shingles overlap: a lit top and dark lip belong to the same piece.
+  if (fine && shingleWidth > 0.0) {
+      grainTile = staggered(vec2(cell.x, floor(cell.y * 0.5)), shingleWidth);
+      baseColour *= mod(cell.y, 2.0) == 0.0 ? 1.05 : 0.93;
+  }
+  // Four flat shades per piece (per terrain tile in the original view).
+  if (materialID > 45.0 && materialID <= 210.0 && abs(materialID - 101.0) >= 0.5 &&
+      !rampartStone && !cropMaterial && !footTraffic && !street && !quarry) {
+      float band = floor(noise(grainTile) * 4.0) / 3.0;
       baseColour *= 0.86 + 0.20 * band;
   }
 
-  // Baseline water: anything below the waterline is permanent sea / river.  Depth
-  // tints shelves shallow-blue and open ocean dark; the seabed normal shading from
-  // `light` still applies, so underwater relief reads through the colour.  A thin
-  // noisy foam band right at the waterline keeps coasts and riverbanks legible.
-  if (terrainHeight < waterAlt) {
-      float depth = smoothstep(0.0, 0.20, waterAlt - terrainHeight);
-      baseColour = mix(colourWater, colourDeepWater, depth);
-      float shore = 1.0 - smoothstep(0.0, 0.012, waterAlt - terrainHeight);
-      float foam  = shore * (0.25 + 0.45 * fbm(fragCoord * 220.0));
-      baseColour = mix(baseColour, vec3(0.9), foam);
+  if (isActor) {
+      // Decode the packed integers exactly. Floating mod can turn band
+      // zero into a small fraction and paint the head with the coat.
+      int code = int(abs(actorHere.y));
+      float band = float(code % 100 - 1);
+      float palette = float(code / 100);
+      baseColour = vec3(0.25, 0.78, 0.31);
+      if (palette > 0.5) baseColour = vec3(0.10, 0.76, 0.78);
+      if (palette > 1.5) baseColour = vec3(0.95, 0.31, 0.24);
+      if (palette > 2.5) baseColour = vec3(0.96, 0.73, 0.16);
+      baseColour *= mix(1.0, 0.65, mod(floor(band / 3.0), 2.0));
+      if (band < 0.5) baseColour *= 0.8;
+      if (palette > 3.5 && palette < 4.5) baseColour = vec3(0.43, 0.34, 0.28);
+      if (palette > 4.5 && palette < 5.5) baseColour = vec3(0.61, 0.42, 0.36);
+      if (palette == 4.0 && band >= 10.0) {
+          baseColour = vec3(0.43, 0.34, 0.28);
+          if (band == 11.0 || band == 12.0) baseColour = vec3(0.65, 0.43, 0.39);
+          if (band >= 14.0) baseColour = vec3(0.57, 0.40, 0.35);
+      }
+      if (palette == 6.0) {
+          baseColour = vec3(0.56, 0.47, 0.34);
+          if (band == 10.0 || band == 11.0) baseColour = vec3(0.68, 0.49, 0.42);
+          if (band == 12.0) baseColour = vec3(0.70, 0.58, 0.44);
+          if (band == 14.0) baseColour = vec3(0.86, 0.80, 0.68);
+      }
+      if (palette == 7.0) {
+          baseColour = vec3(0.70, 0.34, 0.16);
+          if (band == 11.0 || band == 12.0) baseColour = vec3(0.53, 0.23, 0.12);
+          if (band >= 14.0) baseColour = vec3(0.61, 0.27, 0.11);
+          if (band == 16.0) baseColour = vec3(0.78, 0.39, 0.17);
+      }
+      if (palette == 8.0) {
+          baseColour = vec3(0.84, 0.82, 0.74);
+          if (band <= 13.0 || band == 16.0 || band == 17.0)
+              baseColour = vec3(0.58, 0.52, 0.47);
+          if (band == 18.0) baseColour = vec3(0.95, 0.92, 0.84);
+      }
+      if (palette == 9.0) {
+          baseColour = vec3(0.35, 0.67, 0.22);
+          if (band == 10.0 || band == 11.0) baseColour = vec3(0.72, 0.77, 0.24);
+          if (band >= 14.0) baseColour = vec3(0.29, 0.53, 0.17);
+      }
+      if (palette == 10.0) {
+          baseColour = vec3(0.51, 0.46, 0.26);
+          if (band >= 12.0) baseColour = vec3(0.41, 0.37, 0.21);
+          if (band == 17.0) baseColour = vec3(0.57, 0.49, 0.29);
+      }
+      if (palette == 11.0) {
+          baseColour = vec3(0.46, 0.48, 0.51);
+          if (band > 0.5) baseColour = vec3(0.35, 0.37, 0.40);
+          if (band > 3.5) baseColour = vec3(0.25, 0.27, 0.30);
+          if (band > 6.5) baseColour = vec3(0.56, 0.57, 0.58);
+      }
+      if (palette == 12.0) {
+          baseColour = vec3(0.39, 0.25, 0.16);
+          if (band == 1.0 || band == 2.0) baseColour = vec3(0.49, 0.32, 0.20);
+          if (band > 2.5) baseColour = vec3(0.28, 0.18, 0.12);
+          if (band == 5.0) baseColour = vec3(0.63, 0.44, 0.29);
+      }
+      if (palette >= 13.0 && palette <= 15.0) {
+          baseColour = palette == 13.0 ? vec3(.64,.37,.18) :
+                       palette == 14.0 ? vec3(.25,.46,.60) : vec3(.32,.49,.24);
+          if (band == 0.0) baseColour = vec3(.81,.64,.46);
+          if (band == 2.0) baseColour = vec3(.22,.17,.13);
+      }
+      if (palette >= 17.0 && palette <= 232.0) {
+          float coat = palette - 17.0;
+          baseColour = vec3(floor(coat / 36.0), floor(mod(coat, 36.0) / 6.0), mod(coat, 6.0)) / 5.0;
+          if (band == 0.0) baseColour = vec3(.81,.64,.46);
+          if (band == 2.0) baseColour = vec3(.22,.17,.13);
+      }
+      if (palette >= 233.0 && palette <= 237.0) {
+          baseColour = vec3(.25,.29,.32); // metal barrel/receiver
+          if (band == 1.0) baseColour = vec3(.42,.25,.12); // timber stock/staff
+          if (band == 2.0) baseColour = vec3(.81,.64,.46); // gripping hands
+          if (band == 3.0) baseColour = vec3(.30,.80,1.0); // staff crystal
+          if (band == 6.0) baseColour = vec3(1.,.30,.07);
+          if (band == 7.0) baseColour = vec3(.85,.76,1.);
+          if (band == 8.0) baseColour = vec3(.10,.58,1.);
+          if (band == 9.0) baseColour = vec3(.57,.75,.30);
+          if (band == 10.0) baseColour = vec3(.97,.69,.32);
+          if (band == 11.0) baseColour = vec3(.78,.36,.94);
+          if (band == 4.0) baseColour = vec3(.10,.16,.20); // rifle scope
+          if (band == 5.0) baseColour = vec3(.30,.33,.25); // box magazine
+      }
+      if (palette >= 238.0 && palette <= 243.0) {
+          float shade = mod(palette - 238.0, 3.0);
+          baseColour = shade < 0.5 ? vec3(.88,.79,.60) :
+              shade < 1.5 ? vec3(.65,.42,.23) : vec3(.28,.23,.20);
+          if (band == 11.0 || band == 15.0) baseColour *= .80;
+          if (palette >= 241.0 && (band == 10.0 || band == 14.0))
+              baseColour = mix(baseColour, vec3(.88,.80,.68), .55);
+      }
+      if (palette == 16.0) {
+          baseColour = band == 0.0 ? vec3(.79,.72,.54) :
+                       band == 1.0 ? vec3(.40,.25,.13) : vec3(.19,.20,.19);
+          baseColour *= .91 + .12 * noise(worldTile);
+      }
+      if (actorHere.y < 0.0) baseColour = vec3(0.9, 0.22, 0.12);
   }
 
-  colour = vec4(light * baseColour, 1.0);
-}#version 330
+  // Baseline water: ground below the waterline. The animated water surface
+  // (shaders/water.fs) is layered over this at all native surface scales, so
+  // it keeps a strong depth tint with a bright turquoise shelf and a hard, foamy
+  // waterline to make the coast legible.  It is ambient-lit ‚Äî the raymarched cast
+  // shadow is skipped below the waterline (see the march above), because shading each
+  // submerged terrain level stamped a hard shadow band per seabed step.
+  if (terrainHeight < waterAlt) {
+      float depth = waterAlt - terrainHeight;
+      float dt = smoothstep(0.0, 0.24, depth);
+      baseColour = mix(colourWater, colourDeepWater, dt);
+      // Bright shelf just off the beach keeps the shoreline readable at map scale.
+      baseColour = mix(baseColour, vec3(0.28, 0.72, 0.74),
+                       (1.0 - smoothstep(0.0, 0.045, depth)) * 0.7);
+      float shore = 1.0 - smoothstep(0.0, 0.010, depth);
+      float foam  = shore * (0.45 + 0.45 * fbm((ownerTile + 0.5) * pix.xy * 240.0));
+      baseColour = mix(baseColour, vec3(0.95), clamp(foam, 0.0, 1.0));
+      light = sunlight(time);
+  }
+
+  colour = vec4((light + fireLight) * baseColour, overheadPass > 0.5 ? fragColor.a : 1.0);
+}
+#version 330
 precision highp float;   // highp so world-anchored coord math stays stable on Android GPUs (see frag.fs)
 
 // Pixel-art deep-space backdrop for the top-down view, rendered as a
@@ -384,11 +1843,276 @@ void main() {
 
     fragColor = vec4(shadeSpace(wpos), 1.0);
 }
-âPNG
-
-   IHDR   Ä      ﬁXwà   sRGB ÆŒÈ  ªIDAThÅΩYøo€F˛N¢(ÀRbâ¥ÀlóNmµñ"A(‹¶Â‡%Añ.ô2Ë‚©»‘…s˛Ç,™Q®¶6ìPƒ⁄
-§V ¶í&±(QîÆÔËûd• dS˜ΩÔ˝“Ò›#APˆÎÏ≥ îﬂV´‚|˚ô¯]X8ñ≠Q´8=õ
-+ˆÎ—x+ËŸ–≥!•c^˛†éÛ¯üdw^+¯∑~%⁄/xjF=˘jV≥K±ﬂ&ëâä|›4D…¡è±ax< …ºÌÙ©óƒtÁ‚∏πH˘œtg/((_ø<ãÂv«·V—T¨]›  åzˆ¨œi±Ëò…]åéLúÛNœ¶ìÅus„óNà$Õ| »≠ÁπöÇ€`OêØê[œÛo”u¯’Õå˚#i¨»`^ˇÈ‰çÖ•xÍˆﬂ∆ÄœTÚ«C›æ„«Mº≈.  Nœ¶•ö˜•ÉÈpL*õƒ“NtÍ-üåê´®¢éD…¨d·ÙlZº≤  YÇL.›4§uà¸ŒÛ!rZ^ÎÙlZ⁄© ∞=	Ou”¿⁄òΩx˝Û @ßÅ4n™õ ıÀ‡≈S8A7t }∞ tcøùTD¥¯I˘ÔÚÕMdY¿€}d˘C∆P›4®‡4•ˆí l/∫i–ãW◊gùÜØ#{Üß+îû∑À!Ru, øˇΩ<+ﬂ∏<ÉÍâ√ñv*T˚fÀ__è∏$äàñonJÛG˜ Lxı≠î‹?LZ>c º˛Âƒ«@≠ŸZÈ:Ê˝‹üo<`C≠Ÿ›}∑¸\Êı?ST»ÈìWÙ‚µË¶ÅmÜˇê¥âÁ∑VÅÒ»‘¨ÎzÑQﬁSU;NË+ESâ’ÏRæS '¿mn¿„°˜©ÎxdYIê©»£àìÌf◊@¿ÜG *ﬂ˝Hﬁ5?zÍÏëq„Òèbt&ÈøuÒÂSkY∏ÀÓﬂi µñá?±,zÑb‡ˆœäBñ?∂ ∂õ›ÖÒq+˚m(öÍc£xø◊’.õ?Ä_‘K¿'jµ@X∑Ó=« ∏√zN€”¯#õ@€Où)aMÑ¥Ø€QI¸∆∆Ì;îcÔ
-tgê	ƒ‹¸x,Êø_òb”Ïf3Üô¢> T¿…Ï^üŒ…[ Tœ√÷Ÿˇ2íî¿(QΩ#K®¡y ∞[¿ïw»%s˚8c/í@ ‰D(‘6ªívë_Ïd¯‡ ^–Ôµº $-"è'≤	œÌ"?˛'˛(ô€AM  ôx/ ÁÛ±èøåOñ?∂8aœ9Ó¥îû¯ø‚V}˜Z¿ºâI éz6t”¿O ÍÕŸ.¯˚_Å€Ïﬂ’BÅ¿∂óŒ/ 9¸˜Ò≤èõ(92ˇ·$b5ª†ˆ(πY/Ê‰Ä¢©p˚éLı@!0I¬è q	å>π"›⁄ Í1\´ÖB‰˝ÛÚcI˛Éo∑ñÖ‡ÆfEËJ¯i5ª¡ÅŒ“¯C‡ˆ™õ&ˆGÇù∞ªb$:êYÕb:ò`‹·H<áŒ!ìÅZ»¢Ú—⁄ø˝0ßwv˜@Ó‚cÄ\ä˘ıgä
-¶ß.∆/ùÖ˘„¸ì!#∫éï÷{YE¯N6±Ω)ÏËüÚ[´ÿ`IÃcÊ@ã€Âqewsú0Mä≈Æ~xÒØµœ7BÿN#uq}‘$Ó,@±Ì‹y&qæéRMa§¸_∆$îÈ‡MÒ⁄ıKT7™›™Œœm#ï?¥dä
-9=zEâRÅnòú∫»ÁE3ÿ¡ÔØii'åû°IÁw¢h*∏ì£û=ãIy¶h*9}Úäñj¥[[ò'Q∂'ŒM%o;}ög”¥y¸˜mdÕ(Q3–æﬁÚ˛Œ˘I‰~é˜Rä(rîø’ì±_‰œ¨d°}U2”—µ÷Ûˇè◊Ÿ.áYÈI    IENDÆB`Ç
+#version 330
+// highp for the same reason as frag.fs: Android honours mediump as true 16-bit and
+// the tile snapping / world-coordinate math needs the precision. A no-op on desktop.
+precision highp float;
+
+// Flat animated water surface, drawn as one quad per visible chunk AFTER the terrain
+// pass (ChunkRenderer::DrawWater). Because it is its own per-frame pass it animates
+// smoothly and ‚Äî unlike the old seabed tint baked into frag.fs ‚Äî never inherits the
+// terrain's raymarched cast shadows.  Every fragment samples the chunk heightmap;
+// dry tiles are discarded and everything below the waterline becomes a single flat
+// sea plane at `waterAlt`.
+//
+// Both views share one smooth depth ramp whose palette is chosen by the tile's
+// biome (see waterRamp).  They differ only in the surface animation:
+//   LOCAL (mapMode 0): fine drifting ripples, posterised to a few flat steps so they
+//     sit on the 10 px tile grid instead of reading as a photo glued to pixel art.
+//   MAP (mapMode 1): a barely-moving shimmer, so coastlines stay clean at a glance.
+// Foam clings to the shoreline in both modes.
+
+uniform sampler2D texture0;   // chunk heightmap (R=temp, G=altitude, B=moisture)
+uniform sampler2D currentMap; // local interior or full sample grid; see riverSurface
+uniform vec2  chunkWorldPos;  // chunk's world origin in pixels (padded-image space)
+uniform float tileWidth;      // world px per tile (TILE_WIDTH)
+uniform vec2  chunkTiles;     // CHUNK_WIDTH, CHUNK_HEIGHT
+uniform float sampleStride;   // distance between samples in physical tiles
+uniform float time;           // GetTime() seconds ‚Äî drives the ripples
+uniform float dayTime;        // scaled day-cycle time ‚Äî drives the light tint
+uniform float waterAlt;       // sea level altitude (TerrainHeight::WATER_ALT)
+uniform float mapMode;        // 0 = local ripples, 1 = map/overview shimmer
+uniform vec4  swimmer;        // centre in local tiles, unit heading (zero for ordinary water)
+uniform vec3  swimmerMotion;  // tail beat, leading waist sway, shark flag
+
+in vec2 fragTexCoord;
+out vec4 fragColor;
+
+// Shared by land, water and the CPU query. Sunrise and sunset have the
+// same elevation but opposite directions along the daily arc.
+vec3 sunlight(float phase) {
+    float elevation = sin(phase);
+    float morning = smoothstep(-.5,.5,cos(phase));
+    vec3 horizon = mix(vec3(.91,.46,.38),vec3(1.0,.65,.46),morning);
+    vec3 light = mix(vec3(.19,.27,.57),horizon,smoothstep(-.22,.20,elevation));
+    return mix(light,vec3(1.0,.97,.91),smoothstep(.20,.84,elevation));
+}
+
+vec3 surfaceLight(float phase, float exposure) {
+    // Interpolate the light reaching the ground, not its tint. Moving
+    // into shade must never brighten a channel, even under a red sunset.
+    vec3 sun = sunlight(phase);
+    if (exposure >= .8) return sun*exposure;
+    vec3 sky = mix(vec3(.15,.25,.52),vec3(.86,.91,1.0),smoothstep(-.22,.84,sin(phase)));
+    float indirect = exposure < .4 ? exposure : .8-exposure;
+    return sky*indirect + sun*(exposure-indirect);
+}
+
+
+float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+               mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+
+// Posterise to flat bands, like the terrain's quantised colours.
+float quant(float x, float n) { return floor(x * n + 0.5) / n; }
+
+// Along/across the spine, in tiles. Match Swimmer::contains on the fifth-tile
+// grid. Leave the shoulders steady as the wave runs down the narrow tail stock.
+float sharkShadow(float x, float across) {
+    float bend = clamp((0.30 - x) / 3.50, 0.0, 1.0);
+    across -= bend * bend * (swimmerMotion.x + (1.0 - bend) * swimmerMotion.y);
+    float y = abs(across);
+    float nose = max(0.0, x - 0.42);
+    float width = 0.15 + 0.63 * smoothstep(-2.25, 0.25, x) - 0.19 * nose * nose;
+    float body = min(width - y, x + 2.30);
+
+    // Curved, swept-back pectorals and a second small pair.
+    float reach = max(0.0, y - 0.60);
+    float pectoral = min(1.85 - y, 0.59 - 0.32 * reach - abs(x - 0.32 + 0.45 * reach + 0.25 * reach * reach));
+    float pelvic = min(0.73 - y, 0.48 - 0.46 * y - abs(x + 0.85 + 0.85 * y));
+
+    // From above, the vertical tail's lower lobe overlaps the base of
+    // the upper one. Taper to a single narrow tip along the moving spine.
+    // Round the end at one texel so a diagonal tip still shares an edge.
+    float caudalX = abs(x + 2.60);
+    float cap = max(0.0, caudalX - 0.88);
+    float caudal = min(0.19 - 0.03 * caudalX * caudalX - y, 0.21 - sqrt(cap * cap + y * y));
+    float margin = max(max(body, pectoral), max(pelvic, caudal));
+    // Thin fins transmit more light than the spine. Feather inward so even
+    // the changing wave highlights never pull a tip off its inspection cell.
+    if (margin < 0.0) return 0.0;
+    return 0.5 + 0.5 * quant(smoothstep(0.0, 0.48, margin), 4.0);
+}
+
+float swimmerShadow(vec2 local) {
+    vec2 p = local - swimmer.xy;
+    if (swimmerMotion.z < 0.5) {
+        // Match Swimmer::contains even on the fish's fork: snap to the
+        // fifth-tile centre, then subtract the position in world units.
+        vec2 centre = (floor(local * 5.0) + 0.5) * (tileWidth / 5.0);
+        p = (centre - swimmer.xy * tileWidth) / tileWidth;
+    }
+    float x = dot(p, swimmer.zw);
+    float y = dot(p, vec2(-swimmer.w, swimmer.z));
+    if (swimmerMotion.z > 0.5) return sharkShadow(x, y);
+
+    // Only the tail beat moves the fish's outline. Feather on the inside
+    // so the surface can modulate the light without moving the hook target.
+    float bend = clamp(-x - 0.3, 0.0, 1.0);
+    y = abs(y - 0.22 * swimmerMotion.x * bend * bend * (3.0 - 2.0 * bend));
+    float body = length(vec2(x - 0.15, y * (2.5 - 0.45 * x))) - 0.96;
+    float fins = abs(x + 0.85 * y - 0.35) + 0.70 * y - 0.43;
+    float tail = max(y + 0.45 * (x + 0.27), max(-x - 1.34, -x - (1.04 + 0.80 * y)));
+    float edge = min(body, min(fins, tail));
+    if (edge > 0.0) return 0.0;
+    return quant(1.0 - smoothstep(-0.10, 0.10, edge), 4.0);
+}
+
+// Crossfade two drifting patterns. Each resets while invisible, so bends
+// only distort the noise over a short distance, even after hours of play.
+float riverGlints(vec2 p, vec2 flow) {
+    float a = fract(time * 0.25);
+    float b = fract(a + 0.5);
+    vec2 travel = flow * 12.0; // up to three tiles per second
+    float first = vnoise((p - travel * (a - 0.5)) * 0.32);
+    float second = vnoise((p - travel * (b - 0.5)) * 0.32 + 37.0);
+    float weight = smoothstep(0.0, 0.5, abs(a - 0.5));
+    return mix(smoothstep(0.53, 0.86, first), smoothstep(0.53, 0.86, second), weight);
+}
+
+// Chunk::riverCurrent stores XY in 1..255. X=0 marks the quiet mixing
+// zone, with a three-bit feather and five-bit optical depth in Y. Read
+// the same tile at every zoom, never interpolate these packed bytes.
+vec2 riverSurface(ivec2 tile, inout float depth, out float mouth) {
+    mouth = 0.0;
+    ivec2 size = textureSize(currentMap, 0);
+    if (size != textureSize(texture0, 0)) {
+        if (size != ivec2(chunkTiles)) return vec2(0.0); // 1x1 fallback
+        tile -= 2 * ivec2(chunkTiles);
+    }
+    vec2 bytes = round(texelFetch(currentMap, tile, 0).ra * 255.0);
+    if (bytes.x == 0.0) {
+        mouth = floor(bytes.y / 32.0) / 7.0;
+        depth = mix(depth, mod(bytes.y, 32.0) * .001, mouth);
+        return vec2(0.0);
+    }
+    return (bytes - 128.0) / 127.0;
+}
+
+// A four-stop depth ramp: bright shelf at the waterline down to open water.
+struct Ramp { vec3 shelf, mid, deep, open; };
+
+Ramp mixRamp(Ramp x, Ramp y, float t) {
+    return Ramp(mix(x.shelf, y.shelf, t), mix(x.mid, y.mid, t),
+                mix(x.deep, y.deep, t), mix(x.open, y.open, t));
+}
+
+// Water colour reads by biome: a tile's own climate (heightmap R=temp, B=moisture)
+// picks the palette, so frozen seas run pale steel, warm clear coasts turquoise,
+// swamps murky green and desert coasts deep blue.  Thresholds mirror biomeGround()
+// in frag.fs.  The palettes blend so coastlines cross biomes smoothly.
+Ramp waterRamp(float temp, float moist) {
+    Ramp r = Ramp(vec3(0.46, 0.82, 0.80), vec3(0.18, 0.56, 0.70),
+                  vec3(0.06, 0.30, 0.54), vec3(0.02, 0.11, 0.32)); // temperate
+    Ramp pCold  = Ramp(vec3(0.66, 0.80, 0.86), vec3(0.38, 0.58, 0.70),
+                       vec3(0.16, 0.34, 0.52), vec3(0.06, 0.16, 0.32));
+    Ramp pTrop  = Ramp(vec3(0.42, 0.92, 0.80), vec3(0.08, 0.72, 0.70),
+                       vec3(0.02, 0.42, 0.62), vec3(0.01, 0.20, 0.44));
+    Ramp pSwamp = Ramp(vec3(0.30, 0.58, 0.50), vec3(0.12, 0.38, 0.40),
+                       vec3(0.05, 0.22, 0.28), vec3(0.02, 0.11, 0.19));
+    Ramp pArid  = Ramp(vec3(0.30, 0.64, 0.78), vec3(0.10, 0.40, 0.64),
+                       vec3(0.03, 0.20, 0.48), vec3(0.01, 0.07, 0.26));
+
+    float wCold  = 1.0 - smoothstep(0.15, 0.30, temp);
+    float wTrop  = smoothstep(0.52, 0.72, temp) * smoothstep(0.30, 0.55, moist);
+    float wArid  = smoothstep(0.52, 0.70, temp) * (1.0 - smoothstep(0.16, 0.34, moist));
+    float wSwamp = smoothstep(0.55, 0.72, temp) * smoothstep(0.66, 0.80, moist);
+
+    r = mixRamp(r, pCold, wCold);
+    r = mixRamp(r, pTrop, wTrop);
+    r = mixRamp(r, pArid, wArid);
+    r = mixRamp(r, pSwamp, wSwamp);   // wettest wins over tropical
+    return r;
+}
+
+// 1 when real land lies within R tiles, else 0 (used to gate shore foam).
+float nearLand(ivec2 tile) {
+    ivec2 hi = textureSize(texture0, 0) - ivec2(1);
+    ivec2 lo = ivec2(0);
+    const int R = 2;
+    float m = texelFetch(texture0, clamp(tile + ivec2( R,  0), lo, hi), 0).g;
+    m = max(m, texelFetch(texture0, clamp(tile + ivec2(-R,  0), lo, hi), 0).g);
+    m = max(m, texelFetch(texture0, clamp(tile + ivec2( 0,  R), lo, hi), 0).g);
+    m = max(m, texelFetch(texture0, clamp(tile + ivec2( 0, -R), lo, hi), 0).g);
+    m = max(m, texelFetch(texture0, clamp(tile + ivec2( R,  R), lo, hi), 0).g);
+    m = max(m, texelFetch(texture0, clamp(tile + ivec2(-R,  R), lo, hi), 0).g);
+    m = max(m, texelFetch(texture0, clamp(tile + ivec2( R, -R), lo, hi), 0).g);
+    m = max(m, texelFetch(texture0, clamp(tile + ivec2(-R, -R), lo, hi), 0).g);
+    return step(waterAlt, m);
+}
+
+void main() {
+    vec2 extent = vec2(textureSize(texture0, 0));
+    ivec2 tile = ivec2(floor(fragTexCoord * extent));
+    vec4 texel = texelFetch(texture0, tile, 0);
+    float alt = texel.g;
+    if (alt >= waterAlt) discard;               // dry land: nothing to draw
+
+    float depth = waterAlt - alt;               // 0 at the waterline, grows offshore
+    float mouth;
+    vec2 flow = riverSurface(tile, depth, mouth);
+
+    // Tile-centre world position, so a whole 10 px tile shares one shade (matching
+    // the terrain's 1-texel-per-tile, nearest-upscaled render).
+    vec2 P = chunkWorldPos / tileWidth + vec2(tile) * max(1.0, sampleStride) + 0.5 - chunkTiles;
+
+    vec3 lc = sunlight(dayTime);
+    float coast = nearLand(tile);
+    // Two coarse samples can span the entire outflow. Thin the foam there
+    // rather than joining the two shores with a white bar at map scale.
+    coast *= mix(1.0, 1.0 / max(1.0, sampleStride), mouth);
+
+    // Depth ramp, coloured by this tile's biome.
+    Ramp r = waterRamp(texel.r, texel.b);
+    vec3 col = mix(r.shelf, r.mid, smoothstep(0.000, 0.045, depth));
+    col = mix(col, r.deep, smoothstep(0.045, 0.120, depth));
+    col = mix(col, r.open, smoothstep(0.120, 0.220, depth));
+
+    if (mapMode > 0.5) {
+        // ‚îÄ‚îÄ MAP: barely-moving shimmer; coastlines read cleanly at a glance ‚îÄ‚îÄ
+        col *= 0.96 + 0.05 * vnoise(P * 0.04 + vec2(0.0, time * 0.10));
+    } else {
+        // ‚îÄ‚îÄ LOCAL: fine drifting ripples, posterised to flat steps ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+        float r1 = vnoise(P * 0.24 + vec2(time * 0.60, time * 0.24));
+        float r2 = vnoise(P * 0.24 + vec2(-time * 0.42, time * 0.52) + 19.7);
+        float ripple = quant((r1 + r2) * 0.5, 4.0);
+        col *= 0.85 + 0.24 * ripple;
+
+        // Attenuate the light below the surface, not the surface itself.
+        // The river glints, foam and transparency below still cross the fish.
+        if (swimmer.zw != vec2(0.0)) {
+            if (texel.a < 1.0) discard; // not natural water
+            vec2 local = fragTexCoord * extent - 2.0 * chunkTiles;
+            float shadow = swimmerShadow(local);
+            if (shadow == 0.0) discard; // retain cached water or another swimmer
+            float visibility = mix(0.72, 0.40, smoothstep(0.01, 0.16, depth));
+            if (swimmerMotion.z > 0.5) visibility *= 1.16;
+            col *= 1.0 - shadow * visibility * (0.64 + 0.36 * lc.g) * (1.06 - 0.22 * ripple);
+        }
+
+        float speed = length(flow);
+        if (speed > 0.0)
+            col = mix(col, r.shelf, 0.42 * sqrt(speed) * riverGlints(P, flow));
+    }
+    col *= 0.84 + 0.16 * lc;
+
+    // ‚îÄ‚îÄ Foam: soft band hugging the shore, breaking gently on the swell ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+    float swell = vnoise(P * 0.30 + vec2(0.0, time * 0.45));
+    float wet = coast * (1.0 - smoothstep(0.0, 0.025, depth));
+    float breaking = coast * step(0.60, swell) * smoothstep(0.0, 0.05, depth);
+    float foam = clamp(wet + breaking, 0.0, 1.0);
+    col = mix(col, vec3(0.95, 0.97, 1.0), foam * (0.45 + 0.40 * lc.g));
+
+    // Deep water nearly opaque; the very shallows let the seabed through.
+    float a = 0.82 + 0.14 * smoothstep(0.0, 0.08, depth);
+    // The ground pass still shows the cut bed and its old foam underneath.
+    a = mix(a, 0.97, mouth);
+    a = max(a, foam);
+    fragColor = vec4(col, clamp(a, 0.0, 0.97));
+}

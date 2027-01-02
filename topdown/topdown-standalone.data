@@ -1611,6 +1611,16 @@ void main() {
       int code = int(abs(actorHere.y));
       float band = float(code % 100 - 1);
       float palette = float(code / 100);
+      // Wildlife pigment only: preserve the base part for coat and
+      // stripe selection. High bands on tools and people are unrelated.
+      bool wildlife = palette <= 12.0 || (palette >= 238.0 && palette <= 243.0);
+      float mark = wildlife ? band : 0.0;
+      bool leg = (wildlife || (palette >= 17.0 && palette <= 232.0)) && band >= 70.0 && band < 82.0;
+      if (leg) {
+          mark = band;
+          band = palette < 11.0 || palette >= 238.0 ? 13.0 : 0.0;
+      }
+      else if (wildlife && band >= 20.0) band = mod(band,20.0);
       baseColour = vec3(0.25, 0.78, 0.31);
       if (palette > 0.5) baseColour = vec3(0.10, 0.76, 0.78);
       if (palette > 1.5) baseColour = vec3(0.95, 0.31, 0.24);
@@ -1625,26 +1635,20 @@ void main() {
           if (band >= 14.0) baseColour = vec3(0.57, 0.40, 0.35);
       }
       if (palette == 6.0) {
-          baseColour = vec3(0.56, 0.47, 0.34);
-          if (band == 10.0 || band == 11.0) baseColour = vec3(0.68, 0.49, 0.42);
-          if (band == 12.0) baseColour = vec3(0.70, 0.58, 0.44);
-          if (band == 14.0) baseColour = vec3(0.86, 0.80, 0.68);
+          baseColour = vec3(0.72, 0.61, 0.46);
+          if (band <= 15.0) baseColour = vec3(0.48, 0.38, 0.29);
+          if (band == 16.0) baseColour = vec3(0.79, 0.69, 0.55);
+          if (band == 18.0) baseColour = vec3(0.95, 0.92, 0.84);
       }
       if (palette == 7.0) {
           baseColour = vec3(0.70, 0.34, 0.16);
           if (band == 11.0 || band == 12.0) baseColour = vec3(0.53, 0.23, 0.12);
           if (band >= 14.0) baseColour = vec3(0.61, 0.27, 0.11);
-          if (band == 16.0) baseColour = vec3(0.78, 0.39, 0.17);
-      }
-      if (palette == 8.0) {
-          baseColour = vec3(0.84, 0.82, 0.74);
-          if (band <= 13.0 || band == 16.0 || band == 17.0)
-              baseColour = vec3(0.58, 0.52, 0.47);
-          if (band == 18.0) baseColour = vec3(0.95, 0.92, 0.84);
+          if (band >= 17.0) baseColour = vec3(0.78, 0.39, 0.17);
       }
       if (palette == 9.0) {
           baseColour = vec3(0.35, 0.67, 0.22);
-          if (band == 10.0 || band == 11.0) baseColour = vec3(0.72, 0.77, 0.24);
+          if (band == 10.0 || band == 11.0) baseColour = vec3(0.41, 0.63, 0.18);
           if (band >= 14.0) baseColour = vec3(0.29, 0.53, 0.17);
       }
       if (palette == 10.0) {
@@ -1660,7 +1664,8 @@ void main() {
       }
       if (palette == 12.0) {
           baseColour = vec3(0.39, 0.25, 0.16);
-          if (band == 1.0 || band == 2.0) baseColour = vec3(0.49, 0.32, 0.20);
+          if (band == 1.0) baseColour = vec3(0.41, 0.27, 0.17);
+          if (band == 2.0) baseColour = vec3(0.49, 0.32, 0.20);
           if (band > 2.5) baseColour = vec3(0.28, 0.18, 0.12);
           if (band == 5.0) baseColour = vec3(0.63, 0.44, 0.29);
       }
@@ -1702,6 +1707,19 @@ void main() {
           baseColour = band == 0.0 ? vec3(.79,.72,.54) :
                        band == 1.0 ? vec3(.40,.25,.13) : vec3(.19,.20,.19);
           baseColour *= .91 + .12 * noise(worldTile);
+      }
+      if (mark >= 20.0 && mark < 60.0) baseColour *= mark < 40.0 ? 1.18 : .76;
+      if (mark == 60.0) baseColour = vec3(.055,.04,.03);
+      if (mark == 61.0) baseColour = vec3(.18,.105,.09);
+      if (mark == 62.0) baseColour = vec3(.80,.49,.43);
+      if (mark == 63.0) baseColour = vec3(.88,.82,.69);
+      if (mark == 64.0) baseColour = vec3(.83,.78,.32);
+      if (mark == 65.0) baseColour = vec3(.99,.97,.84);
+      if (leg) {
+          float joint = mod(mark - 70.0, 4.0);
+          if (wildlife) baseColour *= joint < 1.5 ? .88 : joint < 2.5 ? .66 : .51;
+          else baseColour = joint < 1.5 ? vec3(.25,.26,.30) :
+                            joint < 2.5 ? vec3(.21,.14,.10) : vec3(.34,.22,.14);
       }
       if (actorHere.y < 0.0) baseColour = vec3(0.9, 0.22, 0.12);
   }
@@ -1874,6 +1892,9 @@ uniform float waterAlt;       // sea level altitude (TerrainHeight::WATER_ALT)
 uniform float mapMode;        // 0 = local ripples, 1 = map/overview shimmer
 uniform vec4  swimmer;        // centre in local tiles, unit heading (zero for ordinary water)
 uniform vec3  swimmerMotion;  // tail beat, leading waist sway, shark flag
+uniform vec3  swimmerGrid;    // parent cells per tile, current cells, current weight
+uniform vec4  swimmerBody[3]; // round strokes shared with Inspect in ChunkWater.cpp
+uniform vec4  swimmerParent[3];
 
 in vec2 fragTexCoord;
 out vec4 fragColor;
@@ -1900,7 +1921,15 @@ vec3 surfaceLight(float phase, float exposure) {
 
 
 float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    // The river is thousands of tiles from the origin. A sine hash fed
+    // angles above 500,000 radians can collapse to one value on mobile.
+    // Mix the integer lattice instead; neighbouring chunks agree exactly.
+    uvec2 cell = uvec2(ivec2(p));
+    uint h = cell.x * 0x9e3779b9u ^ cell.y * 0x85ebca6bu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    return float(h >> 8u) / 16777216.0;
 }
 float vnoise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
@@ -1940,7 +1969,7 @@ float sharkShadow(float x, float across) {
     return 0.5 + 0.5 * quant(smoothstep(0.0, 0.48, margin), 4.0);
 }
 
-float swimmerShadow(vec2 local) {
+float detailedShadow(vec2 local) {
     vec2 p = local - swimmer.xy;
     if (swimmerMotion.z < 0.5) {
         // Match Swimmer::contains even on the fish's fork: snap to the
@@ -1962,6 +1991,34 @@ float swimmerShadow(vec2 local) {
     float edge = min(body, min(fins, tail));
     if (edge > 0.0) return 0.0;
     return quant(1.0 - smoothstep(-0.10, 0.10, edge), 4.0);
+}
+
+// Same projection as inStroke. Keep the school on the water's world grid,
+// not a little grid centred on each moving animal.
+bool inStroke(vec2 p, vec4 stroke) {
+    vec2 d = vec2(stroke.z, 0.0) - stroke.xy;
+    p -= stroke.xy;
+    p -= d * clamp(dot(p,d) / dot(d,d), 0.0, 1.0);
+    return dot(p,p) <= stroke.w * stroke.w;
+}
+
+float broadShadow(vec2 local, float cells, vec4 body[3]) {
+    vec2 centre = (floor(local * cells) + 0.5) * (tileWidth / cells);
+    vec2 delta = (centre - swimmer.xy * tileWidth) / tileWidth;
+    vec2 p = vec2(dot(delta, swimmer.zw), dot(delta, vec2(-swimmer.w, swimmer.z)));
+    if (inStroke(p, body[0])) return 0.85;
+    if (swimmerMotion.z > 0.5 && (inStroke(p, body[1]) || inStroke(p.yx, body[2]))) return 0.85;
+    return 0.0;
+}
+
+float swimmerShadow(vec2 local) {
+    float cells = swimmerGrid.y;
+    float shadow = cells == 5.0 ? detailedShadow(local) : broadShadow(local, cells, swimmerBody);
+    if (swimmerGrid.z == 1.0) return shadow;
+    // Fifth centres can lie exactly on a half-tile boundary. Resolve that
+    // tie on the lattice instead of letting interpolated UVs pick a side.
+    vec2 centre = (floor(local * cells) + 0.5) / cells;
+    return mix(broadShadow(centre, swimmerGrid.x, swimmerParent), shadow, swimmerGrid.z);
 }
 
 // Crossfade two drifting patterns. Each resets while invisible, so bends
@@ -2082,7 +2139,9 @@ void main() {
         float r1 = vnoise(P * 0.24 + vec2(time * 0.60, time * 0.24));
         float r2 = vnoise(P * 0.24 + vec2(-time * 0.42, time * 0.52) + 19.7);
         float ripple = quant((r1 + r2) * 0.5, 4.0);
-        col *= 0.85 + 0.24 * ripple;
+        // Preserve the mid-tone but keep adjacent bands legible when
+        // the homepage circle shrinks a whole tile to two or three pixels.
+        col *= 0.79 + 0.36 * ripple;
 
         // Attenuate the light below the surface, not the surface itself.
         // The river glints, foam and transparency below still cross the fish.
